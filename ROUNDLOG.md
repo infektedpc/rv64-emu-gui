@@ -57,4 +57,164 @@ Verification:
 - GUI NOT run: no display / Wayland compositor in the sandbox.
   Joel's on-box run is the real visual verification.
 
-Push: (recorded after the push attempt)
+Push: landed on `main`, head `1dca35f473c79a3150312fbd7eb73df94f2dc5a4`
+(verified via `list_commits`; README.md confirmed readable on GitHub).
+Note: the provider also created its own "Initial commit"
+`a346197c4e1b2f17aa7c70b56fcab56868c65aa6` just before the snapshot, as
+the snapshot-push doc warns. Pushed paths: Cargo.toml, Cargo.lock,
+README.md, ROUNDLOG.md, src/main.rs, src/app.rs. `assets/hello.elf`
+excluded (binary); sync record saved at
+`~/workspace/rv64-emu-gui.muse-github-snapshot-sync.json`.
+
+Next: step 2 — emulator thread + Run/Pause/Step/Reset + status line.
+
+## Step 2 — Emulator thread + Run/Pause/Step/Reset + status line (2026-12-04)
+
+- New `src/emu_thread.rs`: `spawn_emulator()` starts a background
+  thread owning the emulator. UI → thread `Command`s
+  (LoadUser / LoadSystem / LoadKernel / Run / Pause / Step / Reset /
+  SetSpeed / SetBudget / InputBytes / InputEvent / RequestStatus /
+  RequestFrame); thread → UI `Event`s (Loaded / Status / Output /
+  Frame / Error / Note / Finished) over `std::sync::mpsc`
+  channels. The UI polls the channel on a 50 ms timer subscription.
+- Run loop: one chunk per ~50 ms tick, chunk = speed/20
+  instructions (min 1,000; speed 0 = unpaced 1M/tick), sleeps the
+  remainder so the pace approximates the speed target. Step runs
+  exactly 1 instruction. Reset reloads the last load spec.
+- Status snapshot: pc, privilege, cycles, instret, halted, exit
+  code, x0–x31; the status line shows
+  `pc=… mode=… cycles=… instret=… running/paused/halted [exit=…]`.
+- Instruction budget auto-pauses at the limit with a Note.
+- UI: Run / Pause / Step / Reset buttons, speed + budget text
+  fields with Apply, status line.
+
+Verification:
+- `cargo build --offline` — OK, 0 warnings.
+- `cargo test --offline` — 8 passed (see steps 3–5 for the
+  per-step tests; the protocol tests here:
+  `user_hello_runs_to_exit_zero_via_thread`,
+  `step_advances_one_instruction_and_reports_status` (pc +4,
+  instret 1, a1 = entry after the auipc),
+  `pause_stops_progress` (instret frozen across two polls after
+  Pause), `reset_reloads_the_program`,
+  `bad_elf_reports_error_and_keeps_idle_state`).
+- `cargo clippy --offline --all-targets` — 0 warnings (large
+  enum variants boxed: `Event::Status`, `Message::IcedEvent`).
+- `cargo fmt --check` — clean.
+
+## Step 3 — UART terminal + input (2026-12-04)
+
+- Thread drains output deltas each tick: user mode from the
+  syscall bridge capture (`captured_stdout` / `captured_stderr`,
+  `enable_capture` at load); system mode from `uart_output()`.
+  Deltas arrive as `Event::Output`.
+- UI: monospace scrollable terminal (tail-capped at 8,000 chars,
+  snaps to the bottom on new output), text input + Send (appends
+  `\n`), on-screen Enter (`\r`), Esc, Tab, and arrow keys (ANSI
+  `ESC [ A/B/C/D`). Input goes to the guest UART in system mode
+  (`SystemEmulator::push_input`).
+- **Known limit — user-mode stdin is NOT wired:** the syscall
+  bridge reads host stdin directly and `rv-linux-user` has no
+  input-injection API, so terminal input in user mode is dropped
+  with an `Event::Note` (and a hint under the terminal). The demo
+  hello does not read stdin, so this does not affect it.
+
+Verification:
+- Headless test `system_demo_hello_prints_three_lines_via_thread`:
+  demo hello via the thread, all three lines arrive via the
+  channel exactly —
+  `hello from rv64emu\r\nsbi: hello\r\ndbcn: hello\r\n` — and the
+  run finishes with exit code 0.
+- Headless test `user_hello_runs_to_exit_zero_via_thread`: the
+  synthetic user-mode hello prints `hello from rv64-emu\n` via
+  the channel and exits 0.
+
+## Step 4 — Display view + input (2026-12-04)
+
+- Thread snapshots the guest display: virtio-gpu scanout
+  (`virtio[1].gpu.scanout_pixels`, when `has_scanout`) preferred,
+  else the memory-mapped framebuffer (`SystemBus.fb.pixels`,
+  both XRGB8888), converted to RGBA (`[B,G,R,X]` → `[R,G,B,255]`)
+  and sent as `Event::Frame` (throttled to ~200 ms while running,
+  plus on load / step / request). User mode has no framebuffer —
+  no frames are sent.
+- UI: `widget::image` with an `iced` RGBA `Handle::from_rgba`
+  (verified in the pinned iced 0.14 sources), `ContentFit::Contain`
+  (aspect-fit), in a fixed-height container. Click sends
+  virtio-input touch press/release + SYN; drag sends relative
+  mouse motion (`rel_x` / `rel_y` + SYN) — relative deltas, since
+  the widget's on-screen size is not known to the message handler.
+  Host keyboard → virtio-input (evdev codes for letters, digits,
+  Enter 28, Esc 1, Tab 15, Backspace 14, arrows 103–108, Space 57)
+  only while armed: clicking the display or the
+  "Keyboard → guest" toggle arms it, so typing in text fields
+  never leaks keys into the guest.
+
+Verification:
+- Headless test `system_frame_arrives_with_sane_dimensions`:
+  `RequestFrame` after loading the demo hello returns a frame of
+  1024×768 with `1024*768*4` RGBA bytes (the default framebuffer,
+  all zeroes — the hello draws nothing).
+- Headless test `xrgb_to_rgba_converts_channels`: `[0x11, 0x22,
+  0x33, 0x44]` → `[0x33, 0x22, 0x11, 255]`.
+- `cargo build --offline` — OK, 0 warnings.
+
+## Step 5 — Registers view + demo hello + file loading (2026-12-04)
+
+- Registers panel: pc + privilege + cycles + instret + halted +
+  exit code, then x0–x31 in rows of 4 with ABI names, from the
+  `StatusSnapshot` the thread streams (20/s while running).
+- **Load demo hello** button: the embedded `assets/hello.elf`
+  via `include_bytes!` (no runtime reference to the Android
+  emulator's path), loaded as a bare-metal system ELF.
+- File loading via path text fields + Load button (no chooser:
+  `xdg-portal` / `rfd` features are not in this libcosmic pin):
+  User ELF and Bare-metal ELF take an ELF path; Linux kernel takes
+  kernel path + optional initrd path + bootargs (default
+  `console=ttyS0`), wired to `load_elf` /
+  `load_linux_kernel` through the thread's `LoadUser` /
+  `LoadSystem` / `LoadKernel` commands. Load failures surface as
+  `Event::Error` in the note line; the previous state is kept.
+
+Verification:
+- `cargo test --offline` — 8 passed, 0 failed (full suite:
+  user hello exit 0, system demo hello three lines + exit 0,
+  step/status, pause freeze, reset re-run exit 0, bad-ELF error,
+  frame dimensions, XRGB→RGBA).
+- `cargo build --offline` — OK, 0 warnings.
+- `cargo clippy --offline --all-targets` — 0 warnings.
+- `cargo fmt --check` — clean.
+- Headless end-to-end for this step: the embedded demo hello
+  loads via the thread and runs to halt with exit 0
+  (`system_demo_hello_prints_three_lines_via_thread`).
+
+Push: steps 2–5 landed in a single snapshot (they were built and
+verified as one unit — the thread, terminal, display, registers,
+and loader share `emu_thread.rs` / `app.rs` and cannot be split
+into per-step snapshots retroactively). **Push NOT landed yet:**
+the snapshot-push attempt 2026-12-04 ~22:05 MST hit
+`approval_expired` — the approval card timed out before Joel
+tapped it, so nothing was written and the sync record is
+unchanged (head still `1dca35f4…`). Coordinator retry 2026-12-04
+~23:00 MST: first attempt died in a service restart mid-flight
+(head re-checked afterwards, still `1dca35f4…` — nothing was
+written); the `/tmp` manifest was wiped by the restart, so the
+manifest was recreated at
+`~/workspace/rv64-emu-gui-manifest.nul` (same 7 UTF-8 paths,
+verified UTF-8, binary `assets/hello.elf` excluded); second
+attempt also hit `approval_expired`. Exact retry command (head
+still `1dca35f4…`):
+
+```
+/opt/hatch/bin/github push-files --owner infektedpc --repo rv64-emu-gui --branch main --message "Steps 2-5: emulator thread + Run/Pause/Step/Reset, UART terminal, display, registers + demo hello + file loading" --source-dir /home/hatch/workspace/rv64-emu-gui --paths-file /home/hatch/workspace/rv64-emu-gui-manifest.nul
+```
+
+Re-verify the head still matches `1dca35f4…` before retrying;
+on success append the confirmed SHA to
+`~/workspace/rv64-emu-gui.muse-github-snapshot-sync.json` and
+update this entry. The push needs Joel's tap on the approval
+card — it expires if not tapped in time, so retry only while
+he is around to tap it.
+
+Next: Joel's on-box run — the real visual verification (window,
+terminal, display, registers, demo hello, file loading).

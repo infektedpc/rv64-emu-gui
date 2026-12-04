@@ -1,4 +1,5 @@
 mod app;
+mod emu_thread;
 
 fn main() -> cosmic::iced::Result {
     cosmic::app::run::<app::App>(

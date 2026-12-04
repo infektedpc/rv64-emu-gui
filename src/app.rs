@@ -1,22 +1,262 @@
 //! libcosmic app shell for the RV64 emulator GUI.
 //!
-//! Step 1: window shell only — title, dark theme, a placeholder
-//! body. The emulator thread (step 2), terminal (step 3), display
-//! (step 4) and registers / file loading (step 5) attach here.
+//! Steps 2-5: the emulator runs on a background thread
+//! ([`crate::emu_thread`]); this UI polls its event channel on a
+//! 50 ms timer subscription and renders:
+//!
+//! * Run / Pause / Step / Reset + speed + instruction budget +
+//!   status line (step 2),
+//! * UART terminal + text input + on-screen keys (step 3),
+//! * guest display (framebuffer / virtio-gpu scanout) with
+//!   click/drag touch and an armable virtio-input keyboard (step 4),
+//! * registers panel + demo hello + file loading via path fields
+//!   (step 5).
+//!
+//! No file chooser: `xdg-portal` / `rfd` features are not in this
+//! libcosmic pin, so loading uses path text fields + a Load button.
+//!
+//! The GUI cannot run in the sandbox (no display / Wayland
+//! compositor); verification there is build / test / clippy / fmt
+//! plus the headless thread tests in `emu_thread.rs`.
+
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::Duration;
 
 use cosmic::app::{Core, Task};
-use cosmic::widget;
+use cosmic::iced::widget::image::Handle as ImageHandle;
+use cosmic::iced::widget::scrollable::{snap_to, RelativeOffset};
+use cosmic::iced::{event, keyboard, Length, Point};
+use cosmic::widget::{self, Id as WidgetId};
 use cosmic::{Application, Element};
 
-/// Messages the UI handles. Extended in later steps.
+use crate::emu_thread::{spawn_emulator, Command, EmuMode, Event, Frame, StatusSnapshot};
+
+/// Which kind of program the path fields load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoadKind {
+    User,
+    System,
+    Kernel,
+}
+
+/// Messages the UI handles.
 #[derive(Debug, Clone)]
 pub enum Message {
-    /// No-op placeholder so the shell compiles with a real enum.
-    None,
+    /// Timer tick: drain the emulator event channel.
+    Poll,
+    /// A raw iced event (keyboard for virtio-input). Boxed: the
+    /// event type is far larger than the other variants.
+    IcedEvent(Box<cosmic::iced::Event>),
+    Run,
+    Pause,
+    Step,
+    Reset,
+    LoadDemoHello,
+    LoadFromPaths,
+    LoadKindSelected(LoadKind),
+    ElfPathChanged(String),
+    KernelPathChanged(String),
+    InitrdPathChanged(String),
+    BootargsChanged(String),
+    SpeedChanged(String),
+    BudgetChanged(String),
+    ApplySpeedBudget,
+    TerminalInputChanged(String),
+    TerminalSubmit,
+    /// Send one terminal byte (on-screen Enter / Esc / Tab).
+    SendByte(u8),
+    /// Send an ANSI arrow-key escape sequence (on-screen arrows).
+    SendArrow(&'static str),
+    DisplayPressed,
+    DisplayReleased,
+    DisplayMoved(Point),
+    /// Arm / disarm forwarding host keyboard input to virtio-input.
+    ToggleDisplayKeyboard,
 }
+
+const TERMINAL_SCROLL_ID: &str = "terminal-scroll";
+/// Keep only the tail of the terminal so the text widget stays cheap.
+const TERMINAL_CAP_CHARS: usize = 8000;
+
+const REG_NAMES: [&str; 32] = [
+    "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4",
+    "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4",
+    "t5", "t6",
+];
+
+/// The embedded demo hello ELF (bare-metal, system mode).
+const DEMO_HELLO: &[u8] = include_bytes!("../assets/hello.elf");
 
 pub struct App {
     core: Core,
+    cmd_tx: Sender<Command>,
+    evt_rx: Receiver<Event>,
+    status: StatusSnapshot,
+    loaded_mode: Option<EmuMode>,
+    note: String,
+    terminal: String,
+    terminal_input: String,
+    frame: Option<(u32, u32, ImageHandle)>,
+    load_kind: LoadKind,
+    elf_path: String,
+    kernel_path: String,
+    initrd_path: String,
+    bootargs: String,
+    speed_text: String,
+    budget_text: String,
+    display_pressed: bool,
+    last_display_point: Option<Point>,
+    display_keyboard_armed: bool,
+}
+
+impl App {
+    fn send(&self, cmd: Command) {
+        if let Err(e) = self.cmd_tx.send(cmd) {
+            eprintln!("rv64-emu-gui: emulator thread gone: {e}");
+        }
+    }
+
+    /// Apply one drained emulator event. Returns true when the
+    /// terminal grew (caller snaps the scroll view to the bottom).
+    fn apply_event(&mut self, event: Event) -> bool {
+        match event {
+            Event::Loaded { mode, entry } => {
+                self.loaded_mode = Some(mode);
+                self.terminal.clear();
+                self.frame = None;
+                self.note = format!("Loaded {} program, entry {:#x}.", mode.label(), entry);
+                false
+            }
+            Event::Status(s) => {
+                self.status = *s;
+                false
+            }
+            Event::Output(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                self.terminal.push_str(&text);
+                if self.terminal.len() > TERMINAL_CAP_CHARS {
+                    let cut = self.terminal.len() - TERMINAL_CAP_CHARS;
+                    self.terminal = self.terminal[cut..].to_string();
+                }
+                true
+            }
+            Event::Frame(f) => {
+                let Frame {
+                    width,
+                    height,
+                    rgba,
+                } = f;
+                let handle = ImageHandle::from_rgba(width, height, rgba);
+                self.frame = Some((width, height, handle));
+                false
+            }
+            Event::Error(msg) => {
+                self.note = format!("Error: {msg}");
+                false
+            }
+            Event::Note(msg) => {
+                self.note = msg;
+                false
+            }
+            Event::Finished { code, reason } => {
+                self.note = match code {
+                    Some(c) => format!("Finished: {reason} (exit {c})"),
+                    None => format!("Finished: {reason}"),
+                };
+                false
+            }
+        }
+    }
+
+    /// Drain the emulator event channel; true when the terminal grew.
+    fn drain_events(&mut self) -> bool {
+        let mut terminal_grew = false;
+        while let Ok(event) = self.evt_rx.try_recv() {
+            if self.apply_event(event) {
+                terminal_grew = true;
+            }
+        }
+        terminal_grew
+    }
+
+    fn load_from_paths(&mut self) {
+        let read = |path: &str| -> Result<Vec<u8>, String> {
+            std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))
+        };
+        match self.load_kind {
+            LoadKind::User => match read(self.elf_path.trim()) {
+                Ok(bytes) => {
+                    let name = self.elf_path.trim().to_string();
+                    self.send(Command::LoadUser {
+                        bytes,
+                        argv: vec![name],
+                    });
+                }
+                Err(e) => self.note = format!("Error: {e}"),
+            },
+            LoadKind::System => match read(self.elf_path.trim()) {
+                Ok(bytes) => self.send(Command::LoadSystem { bytes }),
+                Err(e) => self.note = format!("Error: {e}"),
+            },
+            LoadKind::Kernel => {
+                let kernel = match read(self.kernel_path.trim()) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        self.note = format!("Error: {e}");
+                        return;
+                    }
+                };
+                let initrd = if self.initrd_path.trim().is_empty() {
+                    None
+                } else {
+                    match read(self.initrd_path.trim()) {
+                        Ok(b) => Some(b),
+                        Err(e) => {
+                            self.note = format!("Error: {e}");
+                            return;
+                        }
+                    }
+                };
+                self.send(Command::LoadKernel {
+                    kernel,
+                    initrd,
+                    bootargs: self.bootargs.clone(),
+                });
+            }
+        }
+    }
+
+    /// Map a host key to a Linux input key code (evdev) for
+    /// virtio-input. Returns None for keys with no mapping.
+    fn key_code(key: &keyboard::Key) -> Option<u16> {
+        match key {
+            keyboard::Key::Named(named) => match named {
+                keyboard::key::Named::Enter => Some(28),
+                keyboard::key::Named::Escape => Some(1),
+                keyboard::key::Named::Tab => Some(15),
+                keyboard::key::Named::Backspace => Some(14),
+                keyboard::key::Named::ArrowUp => Some(103),
+                keyboard::key::Named::ArrowDown => Some(108),
+                keyboard::key::Named::ArrowLeft => Some(105),
+                keyboard::key::Named::ArrowRight => Some(106),
+                _ => None,
+            },
+            keyboard::Key::Character(c) => {
+                let ch = c.chars().next()?;
+                let code = match ch {
+                    'a'..='z' => [
+                        30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31,
+                        20, 22, 47, 17, 45, 21, 44,
+                    ][(ch as u8 - b'a') as usize],
+                    '0'..='9' => [11, 2, 3, 4, 5, 6, 7, 8, 9, 10][(ch as u8 - b'0') as usize],
+                    ' ' => 57,
+                    _ => return None,
+                };
+                Some(code)
+            }
+            keyboard::Key::Unidentified => None,
+        }
+    }
 }
 
 impl Application for App {
@@ -37,37 +277,472 @@ impl Application for App {
     fn init(mut core: Core, _flags: Self::Flags) -> (Self, Task<Self::Message>) {
         core.window.show_headerbar = true;
         core.window.header_title = "RV64 Emulator".to_string();
-        // Dark theme: the emulator GUI is a developer tool; match
-        // Pluto's dark default rather than following the system.
-        // (Theme is applied via a command, as Pluto does in
-        // `apply_theme_pref` — there is no `Core::set_theme`.)
+        let (cmd_tx, evt_rx) = spawn_emulator();
         (
-            Self { core },
+            Self {
+                core,
+                cmd_tx,
+                evt_rx,
+                status: StatusSnapshot::unloaded(),
+                loaded_mode: None,
+                note: "No program loaded. Load the demo hello or a file below.".to_string(),
+                terminal: String::new(),
+                terminal_input: String::new(),
+                frame: None,
+                load_kind: LoadKind::System,
+                elf_path: String::new(),
+                kernel_path: String::new(),
+                initrd_path: String::new(),
+                bootargs: "console=ttyS0".to_string(),
+                speed_text: "1000000".to_string(),
+                budget_text: String::new(),
+                display_pressed: false,
+                last_display_point: None,
+                display_keyboard_armed: false,
+            },
             cosmic::command::set_theme(cosmic::Theme::dark()),
         )
     }
 
     fn subscription(&self) -> cosmic::iced::Subscription<Self::Message> {
-        cosmic::iced::Subscription::none()
+        cosmic::iced::Subscription::batch(vec![
+            cosmic::iced::time::every(Duration::from_millis(50)).map(|_| Message::Poll),
+            event::listen().map(|e| Message::IcedEvent(Box::new(e))),
+        ])
     }
 
     fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
         match message {
-            Message::None => Task::none(),
+            Message::Poll => {
+                if self.drain_events() {
+                    return snap_to(
+                        WidgetId::new(TERMINAL_SCROLL_ID),
+                        RelativeOffset::END.into(),
+                    );
+                }
+                Task::none()
+            }
+            Message::IcedEvent(ev) => {
+                // Keyboard -> virtio-input, only while armed (arming
+                // is a deliberate click on the display or the toggle
+                // button, so typing in text fields never leaks keys
+                // into the guest).
+                if !self.display_keyboard_armed {
+                    return Task::none();
+                }
+                let cosmic::iced::Event::Keyboard(key_ev) = *ev else {
+                    return Task::none();
+                };
+                let (key, pressed) = match key_ev {
+                    keyboard::Event::KeyPressed { key, .. } => (key, true),
+                    keyboard::Event::KeyReleased { key, .. } => (key, false),
+                    _ => return Task::none(),
+                };
+                if let Some(code) = Self::key_code(&key) {
+                    self.send(Command::InputEvent(rv_devices::InputEvent::key(
+                        code, pressed,
+                    )));
+                    self.send(Command::InputEvent(rv_devices::InputEvent::syn()));
+                }
+                Task::none()
+            }
+            Message::Run => {
+                self.send(Command::Run);
+                Task::none()
+            }
+            Message::Pause => {
+                self.send(Command::Pause);
+                Task::none()
+            }
+            Message::Step => {
+                self.send(Command::Step);
+                Task::none()
+            }
+            Message::Reset => {
+                self.send(Command::Reset);
+                Task::none()
+            }
+            Message::LoadDemoHello => {
+                self.load_kind = LoadKind::System;
+                self.send(Command::LoadSystem {
+                    bytes: DEMO_HELLO.to_vec(),
+                });
+                Task::none()
+            }
+            Message::LoadFromPaths => {
+                self.load_from_paths();
+                Task::none()
+            }
+            Message::LoadKindSelected(kind) => {
+                self.load_kind = kind;
+                Task::none()
+            }
+            Message::ElfPathChanged(v) => {
+                self.elf_path = v;
+                Task::none()
+            }
+            Message::KernelPathChanged(v) => {
+                self.kernel_path = v;
+                Task::none()
+            }
+            Message::InitrdPathChanged(v) => {
+                self.initrd_path = v;
+                Task::none()
+            }
+            Message::BootargsChanged(v) => {
+                self.bootargs = v;
+                Task::none()
+            }
+            Message::SpeedChanged(v) => {
+                self.speed_text = v;
+                Task::none()
+            }
+            Message::BudgetChanged(v) => {
+                self.budget_text = v;
+                Task::none()
+            }
+            Message::ApplySpeedBudget => {
+                match self.speed_text.trim().parse::<u64>() {
+                    Ok(v) => self.send(Command::SetSpeed(v)),
+                    Err(_) => self.note = "Error: speed must be a number (0 = unpaced)".into(),
+                }
+                let budget = self.budget_text.trim();
+                if budget.is_empty() {
+                    self.send(Command::SetBudget(None));
+                } else {
+                    match budget.parse::<u64>() {
+                        Ok(v) => self.send(Command::SetBudget(Some(v))),
+                        Err(_) => {
+                            self.note = "Error: budget must be a number (empty = none)".into()
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::TerminalInputChanged(v) => {
+                self.terminal_input = v;
+                Task::none()
+            }
+            Message::TerminalSubmit => {
+                if !self.terminal_input.is_empty() {
+                    let mut bytes = self.terminal_input.clone().into_bytes();
+                    bytes.push(b'\n');
+                    self.send(Command::InputBytes(bytes));
+                    self.terminal_input.clear();
+                }
+                Task::none()
+            }
+            Message::SendByte(b) => {
+                self.send(Command::InputBytes(vec![b]));
+                Task::none()
+            }
+            Message::SendArrow(seq) => {
+                self.send(Command::InputBytes(seq.as_bytes().to_vec()));
+                Task::none()
+            }
+            Message::DisplayPressed => {
+                self.display_pressed = true;
+                self.display_keyboard_armed = true;
+                self.send(Command::InputEvent(rv_devices::InputEvent::touch(true)));
+                self.send(Command::InputEvent(rv_devices::InputEvent::syn()));
+                Task::none()
+            }
+            Message::DisplayReleased => {
+                self.display_pressed = false;
+                self.send(Command::InputEvent(rv_devices::InputEvent::touch(false)));
+                self.send(Command::InputEvent(rv_devices::InputEvent::syn()));
+                Task::none()
+            }
+            Message::DisplayMoved(point) => {
+                if self.display_pressed {
+                    if let Some(last) = self.last_display_point {
+                        let dx = (point.x - last.x) as i32;
+                        let dy = (point.y - last.y) as i32;
+                        if dx != 0 {
+                            self.send(Command::InputEvent(rv_devices::InputEvent::rel_x(dx)));
+                        }
+                        if dy != 0 {
+                            self.send(Command::InputEvent(rv_devices::InputEvent::rel_y(dy)));
+                        }
+                        if dx != 0 || dy != 0 {
+                            self.send(Command::InputEvent(rv_devices::InputEvent::syn()));
+                        }
+                    }
+                }
+                self.last_display_point = Some(point);
+                Task::none()
+            }
+            Message::ToggleDisplayKeyboard => {
+                self.display_keyboard_armed = !self.display_keyboard_armed;
+                self.note = if self.display_keyboard_armed {
+                    "Display keyboard armed: host keys go to virtio-input.".to_string()
+                } else {
+                    "Display keyboard disarmed.".to_string()
+                };
+                Task::none()
+            }
         }
     }
 
     fn view(&self) -> Element<'_, Self::Message> {
+        // --- Controls row (step 2) ---
+        let controls = widget::row(vec![
+            widget::button::text("Run").on_press(Message::Run).into(),
+            widget::button::text("Pause")
+                .on_press(Message::Pause)
+                .into(),
+            widget::button::text("Step").on_press(Message::Step).into(),
+            widget::button::text("Reset")
+                .on_press(Message::Reset)
+                .into(),
+            widget::text(self.status.status_line()).into(),
+        ])
+        .spacing(8);
+
+        // --- Speed + budget row (step 2) ---
+        let speed = widget::row(vec![
+            widget::text("Speed (instr/s):").into(),
+            widget::text_input("1000000", self.speed_text.as_str())
+                .on_input(Message::SpeedChanged)
+                .width(Length::Fixed(120.0))
+                .into(),
+            widget::text("Budget (instr):").into(),
+            widget::text_input("empty = none", self.budget_text.as_str())
+                .on_input(Message::BudgetChanged)
+                .width(Length::Fixed(120.0))
+                .into(),
+            widget::button::text("Apply")
+                .on_press(Message::ApplySpeedBudget)
+                .into(),
+        ])
+        .spacing(8);
+
+        // --- Load row (step 5) ---
+        let kind_row = widget::row(vec![
+            widget::button::text("User ELF")
+                .on_press(Message::LoadKindSelected(LoadKind::User))
+                .into(),
+            widget::button::text("Bare-metal ELF")
+                .on_press(Message::LoadKindSelected(LoadKind::System))
+                .into(),
+            widget::button::text("Linux kernel")
+                .on_press(Message::LoadKindSelected(LoadKind::Kernel))
+                .into(),
+            widget::text(match self.load_kind {
+                LoadKind::User => "user mode",
+                LoadKind::System => "bare-metal (system)",
+                LoadKind::Kernel => "Linux kernel (system)",
+            })
+            .into(),
+        ])
+        .spacing(8);
+        let mut load_column: Vec<Element<'_, Message>> = vec![kind_row.into()];
+        match self.load_kind {
+            LoadKind::User | LoadKind::System => {
+                load_column.push(
+                    widget::row(vec![
+                        widget::text("ELF path:").into(),
+                        widget::text_input("/path/to/program.elf", self.elf_path.as_str())
+                            .on_input(Message::ElfPathChanged)
+                            .width(Length::Fill)
+                            .into(),
+                        widget::button::text("Load")
+                            .on_press(Message::LoadFromPaths)
+                            .into(),
+                    ])
+                    .spacing(8)
+                    .into(),
+                );
+            }
+            LoadKind::Kernel => {
+                load_column.push(
+                    widget::row(vec![
+                        widget::text("Kernel:").into(),
+                        widget::text_input("/path/to/vmlinux", self.kernel_path.as_str())
+                            .on_input(Message::KernelPathChanged)
+                            .width(Length::Fill)
+                            .into(),
+                    ])
+                    .spacing(8)
+                    .into(),
+                );
+                load_column.push(
+                    widget::row(vec![
+                        widget::text("Initrd:").into(),
+                        widget::text_input("optional /path/to/initrd", self.initrd_path.as_str())
+                            .on_input(Message::InitrdPathChanged)
+                            .width(Length::Fill)
+                            .into(),
+                    ])
+                    .spacing(8)
+                    .into(),
+                );
+                load_column.push(
+                    widget::row(vec![
+                        widget::text("Bootargs:").into(),
+                        widget::text_input("console=ttyS0", self.bootargs.as_str())
+                            .on_input(Message::BootargsChanged)
+                            .width(Length::Fill)
+                            .into(),
+                        widget::button::text("Load")
+                            .on_press(Message::LoadFromPaths)
+                            .into(),
+                    ])
+                    .spacing(8)
+                    .into(),
+                );
+            }
+        }
+        load_column.push(
+            widget::row(vec![
+                widget::button::text("Load demo hello")
+                    .on_press(Message::LoadDemoHello)
+                    .into(),
+                widget::text("Demo hello is the embedded bare-metal hello.elf (system mode).")
+                    .into(),
+            ])
+            .spacing(8)
+            .into(),
+        );
+        let load_section = widget::column(load_column).spacing(8);
+
+        // --- Terminal (step 3) ---
+        let terminal_text = if self.terminal.is_empty() {
+            "(no output yet)".to_string()
+        } else {
+            self.terminal.clone()
+        };
+        let terminal_view =
+            widget::scrollable(widget::text(terminal_text).font(cosmic::iced::Font::MONOSPACE))
+                .id(WidgetId::new(TERMINAL_SCROLL_ID))
+                .height(Length::Fixed(180.0));
+        let terminal_input_row = widget::row(vec![
+            widget::text_input("type here, Enter to send", self.terminal_input.as_str())
+                .on_input(Message::TerminalInputChanged)
+                .on_submit(|_| Message::TerminalSubmit)
+                .width(Length::Fill)
+                .into(),
+            widget::button::text("Send")
+                .on_press(Message::TerminalSubmit)
+                .into(),
+            widget::button::text("Enter")
+                .on_press(Message::SendByte(b'\r'))
+                .into(),
+            widget::button::text("Esc")
+                .on_press(Message::SendByte(0x1b))
+                .into(),
+            widget::button::text("Tab")
+                .on_press(Message::SendByte(b'\t'))
+                .into(),
+            widget::button::text("↑")
+                .on_press(Message::SendArrow("\x1b[A"))
+                .into(),
+            widget::button::text("↓")
+                .on_press(Message::SendArrow("\x1b[B"))
+                .into(),
+            widget::button::text("←")
+                .on_press(Message::SendArrow("\x1b[D"))
+                .into(),
+            widget::button::text("→")
+                .on_press(Message::SendArrow("\x1b[C"))
+                .into(),
+        ])
+        .spacing(6);
+        let terminal_hint = if self.loaded_mode == Some(EmuMode::User) {
+            "User mode: guest stdin is not wired (bridge reads host stdin); input is dropped."
+        } else {
+            "System mode: input goes to the guest UART."
+        };
+
+        // --- Display (step 4) ---
+        let display_section = widget::column(vec![
+            widget::row(vec![
+                widget::text::heading("Display").into(),
+                widget::text(match &self.frame {
+                    Some((w, h, _)) => format!("{w}×{h}"),
+                    None => String::new(),
+                })
+                .into(),
+                widget::button::text(if self.display_keyboard_armed {
+                    "Keyboard → guest: ON"
+                } else {
+                    "Keyboard → guest: OFF"
+                })
+                .on_press(Message::ToggleDisplayKeyboard)
+                .into(),
+            ])
+            .spacing(8)
+            .into(),
+            widget::container({
+                let display_content: Element<'_, Message> = match &self.frame {
+                    Some((_, _, handle)) => widget::mouse_area(
+                        widget::image(handle.clone())
+                            .width(Length::Fill)
+                            .content_fit(cosmic::iced::ContentFit::Contain),
+                    )
+                    .on_press(Message::DisplayPressed)
+                    .on_release(Message::DisplayReleased)
+                    .on_move(Message::DisplayMoved)
+                    .into(),
+                    None => widget::text(match self.loaded_mode {
+                        Some(EmuMode::User) => "No frame: user mode has no framebuffer.",
+                        Some(_) => "No frame yet — load a system-mode program.",
+                        None => "No frame yet — load a program first.",
+                    })
+                    .into(),
+                };
+                display_content
+            })
+            .height(Length::Fixed(300.0))
+            .into(),
+        ])
+        .spacing(8);
+
+        // --- Registers (step 5) ---
+        let mut reg_rows: Vec<Element<'_, Message>> = vec![widget::text(format!(
+            "pc={:#x} mode={} cycles={} instret={} halted={} exit={}",
+            self.status.pc,
+            self.status.privilege,
+            self.status.cycles,
+            self.status.instret,
+            self.status.halted,
+            match self.status.exit_code {
+                Some(c) => c.to_string(),
+                None => "—".to_string(),
+            },
+        ))
+        .into()];
+        for chunk in self.status.regs.chunks(4).enumerate() {
+            let (i, regs) = chunk;
+            let mut cells: Vec<Element<'_, Message>> = Vec::new();
+            for (j, v) in regs.iter().enumerate() {
+                let idx = i * 4 + j;
+                cells.push(
+                    widget::text(format!("x{idx:<2} {:<4} = {:#018x}", REG_NAMES[idx], v))
+                        .font(cosmic::iced::Font::MONOSPACE)
+                        .into(),
+                );
+            }
+            reg_rows.push(widget::row(cells).spacing(16).into());
+        }
+        let registers_section = widget::column(reg_rows).spacing(4);
+
         let content = widget::column(vec![
             widget::text::heading("RV64 Emulator").into(),
-            widget::text(
-                "No program loaded. The emulator thread, terminal, display, \
-                 and registers views land in steps 2-5.",
-            )
-            .into(),
+            controls.into(),
+            speed.into(),
+            load_section.into(),
+            widget::text::heading("Terminal").into(),
+            terminal_view.into(),
+            terminal_input_row.into(),
+            widget::text(terminal_hint).into(),
+            display_section.into(),
+            widget::text::heading("Registers").into(),
+            registers_section.into(),
+            widget::text(self.note.clone()).into(),
         ])
         .spacing(12)
         .padding(16);
-        widget::container(content).into()
+        widget::container(widget::scrollable(content)).into()
     }
 }

@@ -6,9 +6,30 @@ Linux. Wayland only (no X11) — same libcosmic pin as Pluto, minus the
 
 ## Status
 
-Step 1 (skeleton): the app shell opens a window titled "RV64 Emulator"
-with a dark theme. Steps 2–5 (emulator thread, UART terminal, display,
-registers + file loading) are tracked in `ROUNDLOG.md`.
+Steps 1–5 are done (see `ROUNDLOG.md`): app shell, emulator thread
+with Run / Pause / Step / Reset + speed + instruction budget + status
+line, UART terminal with input, guest display (framebuffer /
+virtio-gpu scanout) with touch + keyboard, registers panel, demo
+hello, and file loading via path fields. The GUI has not been run
+anywhere yet — Joel's on-box run is the real visual verification.
+
+## Use
+
+- **Load demo hello** loads the embedded bare-metal `hello.elf`
+  (system mode) and prints its three lines in the terminal.
+- **User ELF / Bare-metal ELF / Linux kernel** switch the loader;
+  type a path and press **Load** (kernel: also initrd + bootargs).
+  No file chooser: `xdg-portal` / `rfd` are not in this libcosmic
+  pin, so loading uses path fields.
+- **Run / Pause / Step / Reset** drive the guest; **Speed** is the
+  approximate instructions-per-second target (0 = unpaced);
+  **Budget** auto-pauses after that many retired instructions.
+- Terminal input goes to the guest UART in system mode. In user
+  mode guest stdin is not wired (the syscall bridge reads host
+  stdin directly) — input is dropped with a note.
+- Click the display to send touch; drag to send relative motion.
+  **Keyboard → guest** arms host-key forwarding to virtio-input
+  (letters, digits, Enter, Esc, Tab, Backspace, arrows, Space).
 
 ## Build
 
@@ -29,6 +50,9 @@ on-box run is the real visual verification.
 
 - `src/main.rs` — entry point (`cosmic::app::run`).
 - `src/app.rs` — the libcosmic `Application` (state, messages, view).
+- `src/emu_thread.rs` — the background emulator thread: command /
+  event protocol, user + system emulators, output deltas, frame
+  snapshots, status snapshots; headless tests live here.
 - `assets/hello.elf` — the demo hello ELF from the proven core's
   sample (`riscv-emulator-android/sample/hello/hello.elf`), copied in
   for local use and embedded with `include_bytes!`. It is a binary and
