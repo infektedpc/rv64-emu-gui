@@ -1,0 +1,20 @@
+[package]
+name = "rv64-emu-gui"
+version = "0.1.0"
+edition = "2021"
+description = "libcosmic GUI frontend for rv64-emu, the Rust RISC-V emulator for Linux (Wayland only)"
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[dependencies]
+# libcosmic pinned exactly like Pluto (rev ecc5fe4), but WITHOUT the "x11"
+# feature: Wayland only, per Joel. Default features off.
+libcosmic = { git = "https://github.com/pop-os/libcosmic", rev = "ecc5fe4164e1c9024b932382d24ea41f24147e75", default-features = false, features = ["wgpu", "tokio", "wayland"] }
+# Emulator crates from the sibling workspace (path deps).
+rv-core = { path = "../rv64-emu/rv-core" }
+rv-devices = { path = "../rv64-emu/rv-devices" }
+rv-linux-user = { path = "../rv64-emu/rv-linux-user" }
+
+[profile.dev]
+# Keep debug builds usable; libcosmic is heavy, no special tuning yet.
