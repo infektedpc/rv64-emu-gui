@@ -33,6 +33,20 @@ anywhere yet — Joel's on-box run is the real visual verification.
 
 ## Build
 
+Clone the four repos side by side first — this GUI depends on
+them through relative paths (`../rv-core`, `../rv-devices`,
+`../rv64-emu/rv-linux-user`), so they must be siblings of this
+repo, not nested inside it:
+
+```sh
+git clone https://github.com/infektedpc/rv-core.git
+git clone https://github.com/infektedpc/rv-devices.git
+git clone https://github.com/infektedpc/rv64-emu.git
+git clone https://github.com/infektedpc/rv64-emu-gui.git
+```
+
+Then:
+
 ```sh
 cargo build
 cargo test
@@ -61,7 +75,8 @@ on-box run is the real visual verification.
 
 ## Emulator crates
 
-Path dependencies on the sibling workspace `../rv64-emu/`:
+Path dependencies on the sibling repos (all checked out side by
+side — see "Build" above):
 
 - `rv-core` — CPU, decoder, CSR file, memory buses.
 - `rv-devices` — system bus, UART, CLINT, PLIC, framebuffer,

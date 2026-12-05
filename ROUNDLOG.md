@@ -218,3 +218,47 @@ he is around to tap it.
 
 Next: Joel's on-box run — the real visual verification (window,
 terminal, display, registers, demo hello, file loading).
+
+**Push update 2026-12-04 ~16:35 MST:** Steps 2–5 push LANDED after two earlier approval timeouts — head `788536f9` ("Steps 2-5: emulator thread + Run/Pause/Step/Reset, UART terminal, display, registers + demo hello + file loading"), verified on GitHub; sync record updated (2 entries).
+
+## Fix round — sibling-clone layout (2026-12-04)
+
+Joel hit this on his box: `cargo build --release` failed with
+`failed to read /home/infektedpc/rv64-emu/rv-core/Cargo.toml — No
+such file or directory`, because every crate still assumed the old
+local combined layout where `rv-core`/`rv-devices` lived INSIDE
+`rv64-emu/` — but on GitHub they are separate repos.
+
+- `Cargo.toml`: deps are now `rv-core = { path = "../rv-core" }`,
+  `rv-devices = { path = "../rv-devices" }`,
+  `rv-linux-user = { path = "../rv64-emu/rv-linux-user" }`.
+  The canonical layout is four siblings: `rv-core/`,
+  `rv-devices/`, `rv64-emu/`, `rv64-emu-gui/` under one parent.
+- The same fix landed in `rv64-emu` (workspace members now only
+  `rv-linux-user` + `rv-cli`; their core/devices deps are
+  `../../rv-core` / `../../rv-devices`).
+- Found by verifying the sibling layout: `rv-devices`
+  `system.rs` test helper read the hello ELF via
+  `../../riscv-emulator-android/...`, which only worked from the
+  nested layout. Fixed to `../riscv-emulator-android/...` in the
+  sibling `rv-devices` copy (2 tests were failing on that path
+  alone). The nested `rv64-emu/rv-core` + `rv64-emu/rv-devices`
+  copies are now stale duplicates — remove them once the sibling
+  layout is confirmed on Joel's box.
+- `README.md` now documents the sibling layout with the four
+  `git clone` commands.
+
+Verification:
+- `cargo build --offline` in `rv64-emu-gui` — OK, 0 warnings.
+- `cargo test --offline` in `rv64-emu-gui` — 8 passed, 0 failed.
+- `cargo test --workspace --offline` in `rv64-emu` — 55 passed,
+  0 failed; `cargo test --offline` in sibling `rv-core` — 122
+  passed; in sibling `rv-devices` — 47 passed (after the path
+  fix above). `cargo clippy` 0 warnings and `cargo fmt --check`
+  clean in all four checkouts.
+
+Push: `Cargo.toml`, `README.md`, `ROUNDLOG.md` to
+`infektedpc/rv64-emu-gui` (main) via snapshot-push; the matching
+`rv64-emu` files (`Cargo.toml`, `rv-linux-user/Cargo.toml`,
+`rv-cli/Cargo.toml`, `README.md`) and the `rv-devices`
+`src/system.rs` path fix go to their repos in the same round.

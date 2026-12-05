@@ -11,9 +11,9 @@ license = "MIT OR Apache-2.0"
 # libcosmic pinned exactly like Pluto (rev ecc5fe4), but WITHOUT the "x11"
 # feature: Wayland only, per Joel. Default features off.
 libcosmic = { git = "https://github.com/pop-os/libcosmic", rev = "ecc5fe4164e1c9024b932382d24ea41f24147e75", default-features = false, features = ["wgpu", "tokio", "wayland"] }
-# Emulator crates from the sibling workspace (path deps).
-rv-core = { path = "../rv64-emu/rv-core" }
-rv-devices = { path = "../rv64-emu/rv-devices" }
+# Emulator crates from the sibling repos (path deps).
+rv-core = { path = "../rv-core" }
+rv-devices = { path = "../rv-devices" }
 rv-linux-user = { path = "../rv64-emu/rv-linux-user" }
 
 [profile.dev]
