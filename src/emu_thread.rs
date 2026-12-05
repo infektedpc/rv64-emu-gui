@@ -679,9 +679,10 @@ mod tests {
     use super::*;
     use rv_linux_user::testelf;
 
-    /// The embedded demo hello ELF (bare-metal, system mode).
+    /// The embedded demo hello ELF (bare-metal, system mode),
+    /// decoded from the base64 text asset (see `crate::app`).
     fn demo_hello_bytes() -> Vec<u8> {
-        include_bytes!("../assets/hello.elf").to_vec()
+        crate::app::demo_hello().expect("embedded demo hello must decode")
     }
 
     /// Collect events until `pred` matches one of them or the

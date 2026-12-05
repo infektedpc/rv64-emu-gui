@@ -84,8 +84,59 @@ const REG_NAMES: [&str; 32] = [
     "t5", "t6",
 ];
 
-/// The embedded demo hello ELF (bare-metal, system mode).
-const DEMO_HELLO: &[u8] = include_bytes!("../assets/hello.elf");
+/// The embedded demo hello ELF (bare-metal, system mode), stored as
+/// base64 text: the GitHub snapshot-push route is UTF-8 only, so the
+/// binary `assets/hello.elf` itself never reaches the repo (a fresh
+/// clone used to fail to compile on the missing file). Decoded at
+/// runtime by `decode_base64` below; no external crates.
+const DEMO_HELLO_B64: &str = include_str!("../assets/hello.elf.b64");
+
+/// Minimal strict base64 decoder (standard alphabet, `=` padding).
+/// Whitespace is ignored; anything else is an error.
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    fn value(b: u8) -> Result<u8, String> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(format!("invalid base64 character '{}'", b as char)),
+        }
+    }
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !clean.len().is_multiple_of(4) {
+        return Err(format!("invalid base64 length {}", clean.len()));
+    }
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    let (chunks, _) = clean.as_chunks::<4>();
+    for chunk in chunks {
+        let pad = chunk.iter().rev().take_while(|&&b| b == b'=').count();
+        if pad > 2 || chunk[..4 - pad].contains(&b'=') {
+            return Err("invalid base64 padding".to_string());
+        }
+        let mut n: u32 = 0;
+        for (i, &b) in chunk.iter().enumerate() {
+            if b == b'=' {
+                continue;
+            }
+            n |= (value(b)? as u32) << (18 - 6 * i);
+        }
+        out.push((n >> 16) as u8);
+        if pad < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(n as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// The demo hello ELF bytes, decoded from the embedded base64 text.
+pub(crate) fn demo_hello() -> Result<Vec<u8>, String> {
+    decode_base64(DEMO_HELLO_B64)
+}
 
 pub struct App {
     core: Core,
@@ -364,9 +415,10 @@ impl Application for App {
             }
             Message::LoadDemoHello => {
                 self.load_kind = LoadKind::System;
-                self.send(Command::LoadSystem {
-                    bytes: DEMO_HELLO.to_vec(),
-                });
+                match demo_hello() {
+                    Ok(bytes) => self.send(Command::LoadSystem { bytes }),
+                    Err(e) => self.note = format!("Error: demo hello is corrupt: {e}"),
+                }
                 Task::none()
             }
             Message::LoadFromPaths => {
@@ -744,5 +796,32 @@ impl Application for App {
         .spacing(12)
         .padding(16);
         widget::container(widget::scrollable(content)).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_hello_decodes_to_the_original_elf() {
+        let bytes = demo_hello().expect("embedded demo hello must decode");
+        // The original file: 6,224 bytes, md5 f79572efca651c57ea1c4c061bd84713.
+        assert_eq!(bytes.len(), 6224);
+        assert_eq!(&bytes[..4], b"\x7fELF");
+        assert_eq!(bytes[4], 2, "ELF64");
+        assert_eq!(bytes[5], 1, "little-endian");
+        // e_machine at offset 18 (u16 LE): 243 = EM_RISCV.
+        assert_eq!(u16::from_le_bytes([bytes[18], bytes[19]]), 243);
+    }
+
+    #[test]
+    fn base64_decoder_rejects_bad_input() {
+        assert!(decode_base64("AB").is_err(), "length not a multiple of 4");
+        assert!(decode_base64("AB*C").is_err(), "invalid character");
+        assert!(decode_base64("A===").is_err(), "too much padding");
+        assert!(decode_base64("AB=C").is_err(), "padding in the middle");
+        assert_eq!(decode_base64("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(decode_base64("aGVs\nbG8=").unwrap(), b"hello");
     }
 }

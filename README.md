@@ -67,11 +67,16 @@ on-box run is the real visual verification.
 - `src/emu_thread.rs` — the background emulator thread: command /
   event protocol, user + system emulators, output deltas, frame
   snapshots, status snapshots; headless tests live here.
-- `assets/hello.elf` — the demo hello ELF from the proven core's
-  sample (`riscv-emulator-android/sample/hello/hello.elf`), copied in
-  for local use and embedded with `include_bytes!`. It is a binary and
-  is **not** pushed to GitHub by the snapshot-push route (UTF-8 only);
-  regenerate it from the Android emulator's sample if missing.
+- `assets/hello.elf.b64` — the demo hello ELF from the proven core's
+  sample (`riscv-emulator-android/sample/hello/hello.elf`), base64
+  text, decoded at runtime by a hand-written decoder in `src/app.rs`
+  (no new dependencies). The binary `assets/hello.elf` itself is
+  **not** pushed to GitHub — the snapshot-push route is UTF-8 only —
+  which is why the demo is stored this way (a fresh clone used to
+  fail to compile on the missing file). Regenerate the binary with
+  `base64 -d assets/hello.elf.b64 > assets/hello.elf`, or rebuild it
+  from the Android emulator's sample; the app does not need the
+  binary file present to build.
 
 ## Emulator crates
 

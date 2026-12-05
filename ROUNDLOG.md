@@ -262,3 +262,34 @@ Push: `Cargo.toml`, `README.md`, `ROUNDLOG.md` to
 `rv64-emu` files (`Cargo.toml`, `rv-linux-user/Cargo.toml`,
 `rv-cli/Cargo.toml`, `README.md`) and the `rv-devices`
 `src/system.rs` path fix go to their repos in the same round.
+
+## Fix round — demo hello as base64 text (2026-12-04)
+
+Joel's fresh clone failed to compile: `couldn't read
+src/../assets/hello.elf` — the snapshot-push route is UTF-8 only, so
+the binary never reached GitHub and `include_bytes!` broke the build.
+
+- `assets/hello.elf.b64` (8,300 B, single line): base64 of the demo
+  hello ELF (6,224 B, md5 `f79572efca651c57ea1c4c061bd84713`, verified
+  before encoding). The text file goes to GitHub; the binary stays
+  local-only.
+- `src/app.rs`: `include_bytes!("../assets/hello.elf")` replaced with
+  `include_str!("../assets/hello.elf.b64")` + a hand-written strict
+  base64 decoder (~30 lines, no new dependencies); a decode failure
+  is reported in the UI note instead of crashing. The second
+  `include_bytes!` in the `emu_thread.rs` test helper was fixed the
+  same way (it now calls the shared `demo_hello()`).
+- New tests: the decoded bytes are the original ELF (6,224 B, ELF64
+  LE, EM_RISCV) and the decoder rejects bad length/characters/
+  padding.
+
+**Verification:** with `assets/hello.elf` moved away to /tmp,
+`cargo build --offline` passes and `cargo test --offline` passes
+(10 tests, including the headless demo-hello three-lines test) —
+the exact failure Joel hit is gone. Binary restored afterwards
+(md5 re-checked) and tests re-run: 10 passed, 0 failed; `cargo
+clippy --all-targets` 0 warnings; `cargo fmt --check` clean.
+
+Push: `src/app.rs`, `src/emu_thread.rs`, `assets/hello.elf.b64`,
+`README.md`, `ROUNDLOG.md` to `infektedpc/rv64-emu-gui` (main) via
+snapshot-push; the binary `assets/hello.elf` is never pushed.
