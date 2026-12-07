@@ -12,10 +12,14 @@
 //! * registers panel + demo hello + file loading via path fields
 //!   (step 5).
 //!
-//! File loading is via path text fields + a Load button; the kernel
-//! and disk fields also have Browse buttons that open the system
-//! file dialog (libcosmic's xdg-portal file chooser, so the native
-//! KDE dialog on Plasma/Wayland). The dialogs run as async tasks,
+//! File loading is via path text fields with **Browse...**
+//! buttons that open the system file dialog (libcosmic's
+//! xdg-portal file chooser, so the native KDE dialog on
+//! Plasma/Wayland). Picking a file fills the field and loads it
+//! immediately; pressing Enter in a path field loads the typed
+//! path instead. The disk field also has a Browse button, but
+//! picking a disk only fills the field — the disk attaches when
+//! the program is next loaded. The dialogs run as async tasks,
 //! so the UI and the emulator thread keep running while one is open.
 //! The disk is boot-time only: it attaches when a program is loaded
 //! (the guest probes virtio-blk at boot) and cannot be hot-swapped
@@ -58,10 +62,22 @@ pub enum Message {
     Step,
     Reset,
     LoadDemoHello,
-    LoadFromPaths,
+    /// Load the program named in the path fields (Enter in a path
+    /// field). There is no Load button anymore: Browse... picks a
+    /// file and loads it, Enter loads a typed path.
+    Load,
     LoadKindSelected(LoadKind),
     ElfPathChanged(String),
     KernelPathChanged(String),
+    /// Open the system file dialog to pick an ELF program (user
+    /// mode or bare-metal system mode, whichever the kind row
+    /// currently selects).
+    BrowseElf,
+    /// An ELF program was picked in the Browse dialog (None = the
+    /// user cancelled; nothing changes then).
+    ElfFilePicked(Option<String>),
+    /// The Browse dialog itself failed (not a cancellation).
+    ElfDialogFailed(String),
     /// Open the system file dialog to pick a kernel file.
     BrowseKernel,
     /// A kernel file was picked in the Browse dialog (None = the
@@ -75,7 +91,7 @@ pub enum Message {
     BrowseDisk,
     /// A disk image was picked in the Browse dialog (None = the
     /// user cancelled; nothing changes then). Picking only fills
-    /// the field — the disk attaches on the next Load.
+    /// the field — the disk attaches when the program is loaded.
     DiskFilePicked(Option<String>),
     /// The Browse dialog itself failed (not a cancellation).
     DiskDialogFailed(String),
@@ -320,23 +336,35 @@ impl App {
     }
 
     /// Apply a disk path chosen in the Browse dialog: fill the
-    /// disk field only. Unlike the kernel picker this does NOT
-    /// load — the disk attaches at the next Load, because the
-    /// guest probes virtio-blk at boot and cannot be hot-swapped
-    /// into a running guest, and reloading the current guest
-    /// unprompted would destroy its state. The note says so.
+    /// disk field only. Unlike the program pickers this does NOT
+    /// load — the disk attaches when the program is next loaded,
+    /// because the guest probes virtio-blk at boot and cannot be
+    /// hot-swapped into a running guest, and reloading the current
+    /// guest unprompted would destroy its state. The note says so.
     fn apply_disk_path(&mut self, path: String) {
         self.disk_path = path.clone();
-        self.note = format!("Disk set: {path} — attaches on the next Load (boot-time only).");
+        self.note =
+            format!("Disk set: {path} — attaches when the program is loaded (boot-time only).");
     }
 
     /// Apply a kernel path chosen in the Browse dialog: fill the
     /// kernel field and load exactly as if the path had been typed
-    /// and Load pressed — same validation, same error note, same
+    /// and Enter pressed — same validation, same error note, same
     /// `Command::LoadKernel` to the emulator thread.
     fn apply_kernel_path(&mut self, path: String) {
         self.load_kind = LoadKind::Kernel;
         self.kernel_path = path;
+        self.load_from_paths();
+    }
+
+    /// Apply an ELF path chosen in the Browse dialog: fill the ELF
+    /// field and load exactly as if the path had been typed and
+    /// Enter pressed — same validation, same error note, same load
+    /// `Command` to the emulator thread. The load kind (user vs
+    /// bare-metal) is whatever the kind row currently selects; the
+    /// picker never switches modes.
+    fn apply_elf_path(&mut self, path: String) {
+        self.elf_path = path;
         self.load_from_paths();
     }
 
@@ -399,7 +427,8 @@ impl Application for App {
                 evt_rx,
                 status: StatusSnapshot::unloaded(),
                 loaded_mode: None,
-                note: "No program loaded. Load the demo hello or a file below.".to_string(),
+                note: "No program loaded. Load the demo hello or browse for a file below."
+                    .to_string(),
                 terminal: String::new(),
                 terminal_input: String::new(),
                 frame: None,
@@ -485,7 +514,7 @@ impl Application for App {
                 }
                 Task::none()
             }
-            Message::LoadFromPaths => {
+            Message::Load => {
                 self.load_from_paths();
                 Task::none()
             }
@@ -499,6 +528,45 @@ impl Application for App {
             }
             Message::KernelPathChanged(v) => {
                 self.kernel_path = v;
+                Task::none()
+            }
+            Message::BrowseElf => {
+                // Async task, same as the other dialogs: the UI and
+                // the emulator thread keep going while it is open.
+                // The filter only suggests ELF-looking files; the
+                // user can still pick anything via "All files".
+                cosmic::task::future(async move {
+                    use cosmic::dialog::file_chooser::{self, FileFilter};
+                    let elf_filter = FileFilter::new("ELF files").glob("*.elf").glob("*.bin");
+                    let dialog = file_chooser::open::Dialog::new()
+                        .title("Choose an ELF program")
+                        .filter(elf_filter.clone())
+                        .filter(FileFilter::new("All files").glob("*"))
+                        .current_filter(elf_filter);
+                    match dialog.open_file().await {
+                        Ok(response) => match response.url().to_file_path() {
+                            Ok(path) => {
+                                Message::ElfFilePicked(Some(path.to_string_lossy().into_owned()))
+                            }
+                            Err(()) => Message::ElfDialogFailed(format!(
+                                "{} is not a local file",
+                                response.url()
+                            )),
+                        },
+                        Err(file_chooser::Error::Cancelled) => Message::ElfFilePicked(None),
+                        Err(why) => Message::ElfDialogFailed(format!("{why}")),
+                    }
+                })
+            }
+            Message::ElfFilePicked(picked) => {
+                // Cancelled: change nothing.
+                if let Some(path) = picked {
+                    self.apply_elf_path(path);
+                }
+                Task::none()
+            }
+            Message::ElfDialogFailed(why) => {
+                self.note = format!("Error: file dialog failed: {why}");
                 Task::none()
             }
             Message::BrowseKernel => {
@@ -581,8 +649,8 @@ impl Application for App {
             }
             Message::DiskFilePicked(picked) => {
                 // Cancelled: change nothing. Picked: fill the field
-                // only — the disk attaches on the next Load (see
-                // `apply_disk_path`).
+                // only — the disk attaches when the program is loaded
+                // (see `apply_disk_path`).
                 if let Some(path) = picked {
                     self.apply_disk_path(path);
                 }
@@ -751,10 +819,11 @@ impl Application for App {
                         widget::text("ELF path:").into(),
                         widget::text_input("/path/to/program.elf", self.elf_path.as_str())
                             .on_input(Message::ElfPathChanged)
+                            .on_submit(|_| Message::Load)
                             .width(Length::Fill)
                             .into(),
-                        widget::button::text("Load")
-                            .on_press(Message::LoadFromPaths)
+                        widget::button::text("Browse...")
+                            .on_press(Message::BrowseElf)
                             .into(),
                     ])
                     .spacing(8)
@@ -767,6 +836,7 @@ impl Application for App {
                         widget::text("Kernel:").into(),
                         widget::text_input("/path/to/vmlinux", self.kernel_path.as_str())
                             .on_input(Message::KernelPathChanged)
+                            .on_submit(|_| Message::Load)
                             .width(Length::Fill)
                             .into(),
                         widget::button::text("Browse...")
@@ -781,6 +851,7 @@ impl Application for App {
                         widget::text("Initrd:").into(),
                         widget::text_input("optional /path/to/initrd", self.initrd_path.as_str())
                             .on_input(Message::InitrdPathChanged)
+                            .on_submit(|_| Message::Load)
                             .width(Length::Fill)
                             .into(),
                     ])
@@ -792,10 +863,8 @@ impl Application for App {
                         widget::text("Bootargs:").into(),
                         widget::text_input("console=ttyS0", self.bootargs.as_str())
                             .on_input(Message::BootargsChanged)
+                            .on_submit(|_| Message::Load)
                             .width(Length::Fill)
-                            .into(),
-                        widget::button::text("Load")
-                            .on_press(Message::LoadFromPaths)
                             .into(),
                     ])
                     .spacing(8)
@@ -805,13 +874,14 @@ impl Application for App {
         }
         // Disk row (system-mode guests only — bare-metal ELF and
         // Linux kernel alike; user mode has no bus). One shared
-        // field: the disk attaches at the next Load.
+        // field: the disk attaches when the program is loaded.
         if matches!(self.load_kind, LoadKind::System | LoadKind::Kernel) {
             load_column.push(
                 widget::row(vec![
                     widget::text("Disk:").into(),
                     widget::text_input("optional /path/to/disk.img", self.disk_path.as_str())
                         .on_input(Message::DiskPathChanged)
+                        .on_submit(|_| Message::Load)
                         .width(Length::Fill)
                         .into(),
                     widget::button::text("Browse...")
@@ -1011,6 +1081,109 @@ mod tests {
     }
 
     #[test]
+    fn elf_file_picked_fills_field_and_loads() {
+        let mut app = test_app();
+        // A real file (junk bytes): the read succeeds, so the ELF
+        // load is sent to the emulator thread exactly as Enter in
+        // the field would. Default test kind is bare-metal System.
+        let path =
+            std::env::temp_dir().join(format!("rv64-emu-gui-pick-elf-{}.bin", std::process::id()));
+        std::fs::write(&path, b"\x7fELF junk, not a real program").unwrap();
+        let picked = path.to_string_lossy().into_owned();
+        let _ = app.update(Message::ElfFilePicked(Some(picked.clone())));
+        assert_eq!(app.elf_path, picked);
+        assert!(
+            !app.note.starts_with("Error"),
+            "readable picked file must load like typed input, note was: {}",
+            app.note
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn elf_file_picked_missing_file_reports_error() {
+        let mut app = test_app();
+        let missing = std::env::temp_dir()
+            .join(format!("rv64-emu-gui-nope-elf-{}.bin", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        let _ = app.update(Message::ElfFilePicked(Some(missing.clone())));
+        // Field is still filled (same as typing a bad path), but the
+        // load fails through the same validation as typed input.
+        assert_eq!(app.elf_path, missing);
+        assert!(
+            app.note.starts_with("Error: cannot read"),
+            "note was: {}",
+            app.note
+        );
+    }
+
+    #[test]
+    fn elf_dialog_cancelled_changes_nothing() {
+        let mut app = test_app();
+        app.elf_path = "/typed/program.elf".to_string();
+        app.note = "kept".to_string();
+        let _ = app.update(Message::ElfFilePicked(None));
+        assert_eq!(app.elf_path, "/typed/program.elf");
+        assert_eq!(app.note, "kept");
+    }
+
+    #[test]
+    fn elf_file_picked_in_user_mode_keeps_user_kind() {
+        let mut app = test_app();
+        app.load_kind = LoadKind::User;
+        let path =
+            std::env::temp_dir().join(format!("rv64-emu-gui-pick-user-{}.elf", std::process::id()));
+        std::fs::write(&path, b"\x7fELF junk, not a real program").unwrap();
+        let picked = path.to_string_lossy().into_owned();
+        let _ = app.update(Message::ElfFilePicked(Some(picked.clone())));
+        // The picker must never switch modes: user mode stays user.
+        assert_eq!(app.load_kind, LoadKind::User);
+        assert_eq!(app.elf_path, picked);
+        assert!(
+            !app.note.starts_with("Error"),
+            "readable picked file must load, note was: {}",
+            app.note
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn load_message_with_readable_elf_loads_without_error() {
+        let mut app = test_app();
+        // Enter in the field (Message::Load) with a readable file
+        // sends the load, same as the old Load button did.
+        let path =
+            std::env::temp_dir().join(format!("rv64-emu-gui-load-{}.elf", std::process::id()));
+        std::fs::write(&path, b"\x7fELF junk, not a real program").unwrap();
+        app.elf_path = path.to_string_lossy().into_owned();
+        let _ = app.update(Message::Load);
+        assert!(
+            !app.note.starts_with("Error"),
+            "readable typed path must load, note was: {}",
+            app.note
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn load_message_with_missing_elf_reports_error() {
+        let mut app = test_app();
+        let missing = std::env::temp_dir()
+            .join(format!("rv64-emu-gui-nope-load-{}.elf", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        app.elf_path = missing.clone();
+        let _ = app.update(Message::Load);
+        assert!(
+            app.note.starts_with("Error: cannot read"),
+            "note was: {}",
+            app.note
+        );
+        assert!(app.note.contains(&missing), "note was: {}", app.note);
+    }
+
+    #[test]
     fn kernel_file_picked_fills_field_and_loads() {
         let mut app = test_app();
         // A real file (junk bytes): the read succeeds, so the kernel
@@ -1063,7 +1236,7 @@ mod tests {
         let mut app = test_app();
         // A real file (1 KiB of zeroes): picking fills the field
         // and notes the boot-time attach, but loads nothing — the
-        // disk only takes effect on the next Load.
+        // disk only takes effect when the program is loaded.
         let path =
             std::env::temp_dir().join(format!("rv64-emu-gui-disk-{}.img", std::process::id()));
         std::fs::write(&path, vec![0u8; 1024]).unwrap();
@@ -1076,7 +1249,7 @@ mod tests {
             "picking a disk must not switch modes"
         );
         assert!(
-            app.note.contains("attaches on the next Load"),
+            app.note.contains("attaches when the program is loaded"),
             "note must say the disk is boot-time only, note was: {}",
             app.note
         );
@@ -1105,7 +1278,7 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         app.disk_path = missing.clone();
-        let _ = app.update(Message::LoadFromPaths);
+        let _ = app.update(Message::Load);
         assert!(
             app.note.starts_with("Error: cannot read"),
             "note was: {}",

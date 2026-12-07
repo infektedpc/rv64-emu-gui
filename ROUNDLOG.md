@@ -17,6 +17,57 @@ push manifest; it is regenerable from
 `riscv-emulator-android/sample/hello/hello.elf`. `target/` is never
 pushed.
 
+## Load button → Browse button in every mode (2026-12-07)
+
+Joel clicked Load and nothing visibly happened: Load only stages
+the program (Run starts it) and the only feedback is the small
+note line — and the kernel picker only showed in Linux-kernel
+mode, so in the ELF modes there was no picker at all. Now every
+load section has a **Browse...** button instead of Load.
+
+- `src/app.rs`: the "Load" button is gone from the ELF row
+  (user + bare-metal) and from the kernel bootargs row. In its
+  place, the ELF row has a **Browse...** button (`Message::BrowseElf`,
+  new) that opens the same async libcosmic xdg-portal chooser
+  (title "Choose an ELF program", filters "ELF files" (`*.elf`,
+  `*.bin`, the default) and "All files" (`*`)). Picking fills
+  the ELF field and loads immediately via the new
+  `apply_elf_path` — same validation, same error note, same load
+  `Command` as a typed path — and never switches modes (the kind
+  row's User/System selection stands). The kernel mode keeps its
+  existing Browse... button (fill + load, unchanged). Cancelling
+  changes nothing; a dialog failure reports in the note.
+- The typed path fields stay editable, and pressing **Enter** in
+  any of them now loads the typed path (`Message::Load`, new —
+  `on_submit` on the ELF, kernel, initrd, bootargs, and disk
+  fields), so a typed path still has a way to load with no Load
+  button. The old `Message::LoadFromPaths` variant is removed
+  (nothing else used it); the one test that drove it directly
+  now drives `Message::Load`.
+- Unchanged: **Load demo hello** stays as-is; the disk picker
+  stays fill-only (boot-time attach — its note now says
+  "attaches when the program is loaded" instead of "on the next
+  Load", since there is no Load button anymore); Browse+pick
+  still only stages the program halted — Run still starts it.
+- Tests (headless): 6 new, 25 total. ELF pick fills the field
+  and loads (readable temp file, no error note); picked missing
+  file fills the field and reports `Error: cannot read …`;
+  cancel changes neither field nor note; picking in user mode
+  keeps the user kind; `Message::Load` with a readable ELF loads
+  with no error and with a missing ELF reports the read error.
+  The disk-note wording test was updated to the new text.
+
+**Verification:** `cargo build --offline` — OK.
+`cargo test --offline` — **25 passed, 0 failed** (19 existing + 6
+new). `cargo clippy --all-targets --offline` — 0 warnings.
+`cargo fmt --check` — clean. The dialog itself cannot be clicked
+in the sandbox (no display/compositor) — the on-box check is
+Joel's: Browse in each mode, pick a file, confirm it loads and
+Run starts it.
+
+Push (staged, not pushed): `src/app.rs`, `README.md`,
+`ROUNDLOG.md` to `infektedpc/rv64-emu-gui` (main).
+
 ## Browse button — kernel file dialog (2026-12-07)
 
 Joel asked for an open-file dialog to pick a kernel instead of

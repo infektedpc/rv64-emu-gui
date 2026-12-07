@@ -10,8 +10,8 @@ Steps 1–5 are done (see `ROUNDLOG.md`): app shell, emulator thread
 with Run / Pause / Step / Reset + speed + instruction budget + status
 line, UART terminal with input, guest display (framebuffer /
 virtio-gpu scanout) with touch + keyboard, registers panel, demo
-hello, and file loading via path fields, plus a **Browse...** button
-next to the kernel field that opens the system file dialog
+hello, and file loading via path fields with a **Browse...** button
+in every load section that opens the system file dialog
 (libcosmic xdg-portal chooser — the native KDE dialog on
 Plasma/Wayland), and a matching **Browse...** button for a disk
 image in the system-mode load sections. On-box 2026-12-07 Joel confirmed the GUI builds
@@ -22,13 +22,13 @@ and runs; the dialog click itself is his check.
 - **Load demo hello** loads the embedded bare-metal `hello.elf`
   (system mode) and prints its three lines in the terminal.
 - **User ELF / Bare-metal ELF / Linux kernel** switch the loader;
-  type a path and press **Load** (kernel: also initrd + bootargs),
-  or press **Browse...** next to the kernel field to pick the file
-  in the system dialog — picking fills the field and loads it, same
-  as typing the path and pressing Load; cancelling changes nothing.
+  press **Browse...** to pick the file in the system dialog —
+  picking fills the field and loads it; or type a path and press
+  **Enter** (kernel: also initrd + bootargs). Cancelling the dialog
+  changes nothing.
 - **Disk** (bare-metal ELF and Linux kernel): type a disk image
   path or press **Browse...** to pick one — it attaches to
-  virtio-blk on the next **Load** (boot-time only: the guest probes
+  virtio-blk when the program is loaded (boot-time only: the guest probes
   the disk at boot, so it cannot be hot-swapped into a running
   guest). Empty means no disk, exactly as before.
 - **Run / Pause / Step / Reset** drive the guest; **Speed** is the
