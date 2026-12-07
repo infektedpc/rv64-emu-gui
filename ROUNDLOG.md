@@ -552,3 +552,60 @@ guest's frames keep updating in it.
 
 Push (staged, not pushed): `Cargo.toml`, `src/app.rs`,
 `README.md`, `ROUNDLOG.md` to `infektedpc/rv64-emu-gui` (main).
+
+## Display window background — same as the emulator (2026-12-07)
+
+Joel's screenshot: the separate "RV64 Emulator — Display" window
+showed his bright-blue desktop wallpaper through it, while the main
+window was dark. Root cause, traced in libcosmic at this pin
+(`ecc5fe4`): the main window gets its dark background from the
+template (`view_main`, `content_container: true` by default), which
+wraps the app view in a container painted with
+`theme.cosmic().background(theme.transparent).base`. The display
+window bypasses the template — `Cosmic::view` returns
+`app.view_window(id)` directly — and `display_view()` was a bare
+column, so nothing painted a background there. (iced does clear
+every window with the style background color, but on Joel's box
+that evidently does not make the display window opaque — the
+screenshot proves it; the template container is the difference
+between the two windows, so matching it is the fix.)
+
+- `src/app.rs`: `display_view()` now wraps its column in a
+  full-window (`Length::Fill` × `Length::Fill`) container styled
+  with the new `display_background_style()`, which paints exactly
+  the template's color — `theme.cosmic().background(theme.transparent).base`
+  — so it follows the theme in light and dark, never a hardcoded
+  color. Square and borderless, unlike the template's rounded
+  window container: the display window is server-decorated, so a
+  rounded container would leave transparent slivers in the
+  corners. The column itself is now explicitly Fill × Fill so the
+  frame area still stretches to the window exactly as before. The
+  background covers the whole window, so it also shows around a
+  frame smaller than the window (letterboxed image) and behind the
+  "No frame yet" placeholder.
+- Tests (headless): 1 new, 41 total.
+  `display_background_style_uses_theme_window_background` pins the
+  style function against the theme in both dark and light: the
+  background must equal the theme's window background, and the
+  border must be default (square, borderless). No headless
+  assertion on the rendered window is possible — the element tree
+  is opaque to tests and the sandbox has no display — so the
+  visual proof is Joel's on-box check.
+
+**Verification:** `cargo test --offline` — **41 passed, 0 failed**
+(40 existing + 1 new). `cargo build --offline` — OK.
+`cargo fmt --check` — clean. `cargo clippy --all-targets
+--offline` — 1 warning, NOT from this round:
+`clippy::large_enum_variant` on `Loaded` in `src/emu_thread.rs`
+(a file this round did not touch). It appeared with the in-flight
+multi-hart work in `rv-devices` — `SystemEmulator` grew an
+`extra_cpus` field, pushing the enum variants past the lint
+threshold — and `emu_thread.rs` currently carries that agent's
+uncommitted `.borrow()` changes (3 lines differ from pushed head
+`dc0f75ce`), so it was left alone. On-box check is Joel's:
+launch the GUI, confirm the Display window's background is the
+same dark as the main window (no wallpaper showing through),
+with no frame loaded and with a frame running.
+
+Push (staged, not pushed): `src/app.rs`, `ROUNDLOG.md` to
+`infektedpc/rv64-emu-gui` (main).

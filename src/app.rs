@@ -486,50 +486,80 @@ impl App {
     /// placeholder text as before (including the black/idle state
     /// with nothing loaded), in all three modes.
     fn display_view(&self) -> Element<'_, Message> {
-        widget::column(vec![
-            widget::row(vec![
-                widget::text::heading("Display").into(),
-                widget::text(match &self.frame {
-                    Some((w, h, _)) => format!("{w}×{h}"),
-                    None => String::new(),
-                })
+        // The display window bypasses libcosmic's main-window template
+        // (`view_main`), which is what paints the main window's dark
+        // background — without this container the window renders
+        // transparent and the desktop shows through. Same theme window
+        // background as the template; square corners because the
+        // display window is server-decorated, so a rounded container
+        // would leave transparent slivers in the corners.
+        widget::container(
+            widget::column(vec![
+                widget::row(vec![
+                    widget::text::heading("Display").into(),
+                    widget::text(match &self.frame {
+                        Some((w, h, _)) => format!("{w}×{h}"),
+                        None => String::new(),
+                    })
+                    .into(),
+                    widget::button::text(if self.display_keyboard_armed {
+                        "Keyboard → guest: ON"
+                    } else {
+                        "Keyboard → guest: OFF"
+                    })
+                    .on_press(Message::ToggleDisplayKeyboard)
+                    .into(),
+                ])
+                .spacing(8)
                 .into(),
-                widget::button::text(if self.display_keyboard_armed {
-                    "Keyboard → guest: ON"
-                } else {
-                    "Keyboard → guest: OFF"
+                widget::container({
+                    let display_content: Element<'_, Message> = match &self.frame {
+                        Some((_, _, handle)) => widget::mouse_area(
+                            widget::image(handle.clone())
+                                .width(Length::Fill)
+                                .content_fit(cosmic::iced::ContentFit::Contain),
+                        )
+                        .on_press(Message::DisplayPressed)
+                        .on_release(Message::DisplayReleased)
+                        .on_move(Message::DisplayMoved)
+                        .into(),
+                        None => widget::text(match self.loaded_mode {
+                            Some(EmuMode::User) => "No frame: user mode has no framebuffer.",
+                            Some(_) => "No frame yet — load a system-mode program.",
+                            None => "No frame yet — load a program first.",
+                        })
+                        .into(),
+                    };
+                    display_content
                 })
-                .on_press(Message::ToggleDisplayKeyboard)
+                .height(Length::Fill)
                 .into(),
             ])
             .spacing(8)
-            .into(),
-            widget::container({
-                let display_content: Element<'_, Message> = match &self.frame {
-                    Some((_, _, handle)) => widget::mouse_area(
-                        widget::image(handle.clone())
-                            .width(Length::Fill)
-                            .content_fit(cosmic::iced::ContentFit::Contain),
-                    )
-                    .on_press(Message::DisplayPressed)
-                    .on_release(Message::DisplayReleased)
-                    .on_move(Message::DisplayMoved)
-                    .into(),
-                    None => widget::text(match self.loaded_mode {
-                        Some(EmuMode::User) => "No frame: user mode has no framebuffer.",
-                        Some(_) => "No frame yet — load a system-mode program.",
-                        None => "No frame yet — load a program first.",
-                    })
-                    .into(),
-                };
-                display_content
-            })
-            .height(Length::Fill)
-            .into(),
-        ])
-        .spacing(8)
-        .padding(12)
+            .padding(12)
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .class(cosmic::theme::Container::custom(display_background_style))
         .into()
+    }
+}
+
+/// Background style for the display window: the same theme window
+/// background the main window gets from libcosmic's template
+/// (`view_main` paints `theme.cosmic().background(theme.transparent).base`),
+/// so the display window matches the emulator in both light and dark
+/// themes. Square, borderless: the display window is server-decorated.
+fn display_background_style(
+    theme: &cosmic::theme::Theme,
+) -> cosmic::iced::widget::container::Style {
+    cosmic::iced::widget::container::Style {
+        background: Some(cosmic::iced::Background::Color(
+            theme.cosmic().background(theme.transparent).base.into(),
+        )),
+        ..Default::default()
     }
 }
 
@@ -1759,5 +1789,28 @@ mod tests {
         app.frame = None;
         let _ = app.view_window(id);
         let _ = app.view();
+    }
+
+    #[test]
+    fn display_background_style_uses_theme_window_background() {
+        // The display window background must be the theme's window
+        // background in both themes — never a hardcoded color — and
+        // square/borderless so it covers the whole server-decorated
+        // window with no transparent corners.
+        for theme in [cosmic::theme::Theme::dark(), cosmic::theme::Theme::light()] {
+            let style = display_background_style(&theme);
+            assert_eq!(
+                style.background,
+                Some(cosmic::iced::Background::Color(
+                    theme.cosmic().background(theme.transparent).base.into()
+                )),
+                "display background must be the theme window background"
+            );
+            assert_eq!(
+                style.border,
+                cosmic::iced::Border::default(),
+                "display background must be square and borderless"
+            );
+        }
     }
 }
