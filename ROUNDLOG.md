@@ -63,9 +63,10 @@ new). `cargo clippy --all-targets --offline` — 0 warnings.
 in the sandbox (no display/compositor) — the on-box click is
 Joel's check: Browse, pick a kernel, confirm it loads.
 
-Push (staged, not pushed): `Cargo.toml`, `Cargo.lock`,
-`src/app.rs`, `README.md`, `ROUNDLOG.md` to
-`infektedpc/rv64-emu-gui` (main).
+Push: landed on `main`, head `acf51808` ("Add Browse button:
+kernel file dialog via libcosmic xdg-portal chooser"), verified on
+GitHub: `Cargo.toml`, `Cargo.lock`, `src/app.rs`, `README.md`,
+`ROUNDLOG.md`.
 
 ## Step 1 — Skeleton (2026-12-04)
 
@@ -343,3 +344,49 @@ clippy --all-targets` 0 warnings; `cargo fmt --check` clean.
 Push: `src/app.rs`, `src/emu_thread.rs`, `assets/hello.elf.b64`,
 `README.md`, `ROUNDLOG.md` to `infektedpc/rv64-emu-gui` (main) via
 snapshot-push; the binary `assets/hello.elf` is never pushed.
+
+## Disk picker (2026-12-07)
+
+Joel asked: "can i choose a disk?" — yes now. Same Browse-button
+pattern as the kernel file dialog, unblocked by Round 8's `--disk`
+API (pushed: rv-core `deaa675a`, rv-devices `f07587f6`, rv64-emu
+`f23bae40`).
+
+- `src/emu_thread.rs`: `Command::LoadSystem` / `LoadKernel` and
+  the `LoadSpec` they carry gained `disk: Option<Vec<u8>>`;
+  `do_load` calls `SystemEmulator::load_disk` before loading the
+  program — the CLI `--disk` order, so the guest probes the disk
+  at boot. `Reset` reloads the spec, so a disk set at load time
+  is re-attached on reset. No disk (`None`) behaves exactly as
+  before.
+- `src/app.rs`: a Disk field + **Browse...** button in both
+  system-mode load sections (bare-metal ELF and Linux kernel;
+  user mode has no bus, so the field is hidden there). The dialog
+  is the same async libcosmic xdg-portal chooser (title "Choose
+  a disk image", filters "Disk images" (`*.img`, `*.raw`, `*.bin`,
+  the default) and "All files" (`*`)). Picking fills the field
+  only and notes "attaches on the next Load (boot-time only)" —
+  it does NOT reload, because the disk cannot be hot-swapped into
+  a running guest and reloading unprompted would destroy guest
+  state. Cancelling changes nothing; a dialog failure reports in
+  the note. A missing disk path at Load reports `Error: cannot
+  read …` through the same validation as the other path fields.
+  The typed field stays, and the demo hello loads with no disk.
+- Tests (headless): 6 new, 19 total. Thread level — a 2 KiB image
+  lands on virtio-blk slot 0 with capacity 4 sectors; no disk
+  leaves capacity 0; the demo hello still prints its three lines
+  and exits 0 with a disk attached. App level — picked file fills
+  the field and notes the boot-time attach without loading or
+  switching modes; cancel changes nothing; a missing disk at Load
+  reports the read error.
+
+**Verification:** `cargo build --offline` — OK.
+`cargo test --offline` — **19 passed, 0 failed** (13 existing + 6
+new). `cargo clippy --all-targets --offline` — 0 warnings.
+`cargo fmt --check` — clean. The dialog itself cannot be clicked
+in the sandbox (no display/compositor) — the on-box check is
+Joel's: Browse, pick a disk image (e.g. RustOS `disk-riscv.img`),
+Load a kernel, confirm the guest sees the disk.
+
+Push (staged, not pushed): `src/app.rs`, `src/emu_thread.rs`,
+`README.md`, `ROUNDLOG.md` to `infektedpc/rv64-emu-gui` (main).

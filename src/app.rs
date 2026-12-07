@@ -13,10 +13,13 @@
 //!   (step 5).
 //!
 //! File loading is via path text fields + a Load button; the kernel
-//! field also has a Browse button that opens the system file dialog
-//! (libcosmic's xdg-portal file chooser, so the native KDE dialog on
-//! Plasma/Wayland). The dialog runs as an async task, so the UI and
-//! the emulator thread keep running while it is open.
+//! and disk fields also have Browse buttons that open the system
+//! file dialog (libcosmic's xdg-portal file chooser, so the native
+//! KDE dialog on Plasma/Wayland). The dialogs run as async tasks,
+//! so the UI and the emulator thread keep running while one is open.
+//! The disk is boot-time only: it attaches when a program is loaded
+//! (the guest probes virtio-blk at boot) and cannot be hot-swapped
+//! into a running guest.
 //!
 //! The GUI cannot run in the sandbox (no display / Wayland
 //! compositor); verification there is build / test / clippy / fmt
@@ -66,6 +69,16 @@ pub enum Message {
     KernelFilePicked(Option<String>),
     /// The Browse dialog itself failed (not a cancellation).
     KernelDialogFailed(String),
+    /// The disk image path field (system-mode guests only).
+    DiskPathChanged(String),
+    /// Open the system file dialog to pick a disk image.
+    BrowseDisk,
+    /// A disk image was picked in the Browse dialog (None = the
+    /// user cancelled; nothing changes then). Picking only fills
+    /// the field — the disk attaches on the next Load.
+    DiskFilePicked(Option<String>),
+    /// The Browse dialog itself failed (not a cancellation).
+    DiskDialogFailed(String),
     InitrdPathChanged(String),
     BootargsChanged(String),
     SpeedChanged(String),
@@ -161,6 +174,7 @@ pub struct App {
     load_kind: LoadKind,
     elf_path: String,
     kernel_path: String,
+    disk_path: String,
     initrd_path: String,
     bootargs: String,
     speed_text: String,
@@ -244,6 +258,23 @@ impl App {
         let read = |path: &str| -> Result<Vec<u8>, String> {
             std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))
         };
+        // Disk image for system-mode guests (bare-metal ELF and
+        // Linux kernel alike): read once here, attached at load
+        // time by the thread — the CLI `--disk` path. Empty field
+        // = no disk, exactly as before. User mode has no bus, so
+        // the field is ignored there.
+        let disk = match self.load_kind {
+            LoadKind::System | LoadKind::Kernel if !self.disk_path.trim().is_empty() => {
+                match read(self.disk_path.trim()) {
+                    Ok(b) => Some(b),
+                    Err(e) => {
+                        self.note = format!("Error: {e}");
+                        return;
+                    }
+                }
+            }
+            _ => None,
+        };
         match self.load_kind {
             LoadKind::User => match read(self.elf_path.trim()) {
                 Ok(bytes) => {
@@ -256,7 +287,7 @@ impl App {
                 Err(e) => self.note = format!("Error: {e}"),
             },
             LoadKind::System => match read(self.elf_path.trim()) {
-                Ok(bytes) => self.send(Command::LoadSystem { bytes }),
+                Ok(bytes) => self.send(Command::LoadSystem { bytes, disk }),
                 Err(e) => self.note = format!("Error: {e}"),
             },
             LoadKind::Kernel => {
@@ -282,9 +313,21 @@ impl App {
                     kernel,
                     initrd,
                     bootargs: self.bootargs.clone(),
+                    disk,
                 });
             }
         }
+    }
+
+    /// Apply a disk path chosen in the Browse dialog: fill the
+    /// disk field only. Unlike the kernel picker this does NOT
+    /// load — the disk attaches at the next Load, because the
+    /// guest probes virtio-blk at boot and cannot be hot-swapped
+    /// into a running guest, and reloading the current guest
+    /// unprompted would destroy its state. The note says so.
+    fn apply_disk_path(&mut self, path: String) {
+        self.disk_path = path.clone();
+        self.note = format!("Disk set: {path} — attaches on the next Load (boot-time only).");
     }
 
     /// Apply a kernel path chosen in the Browse dialog: fill the
@@ -363,6 +406,7 @@ impl Application for App {
                 load_kind: LoadKind::System,
                 elf_path: String::new(),
                 kernel_path: String::new(),
+                disk_path: String::new(),
                 initrd_path: String::new(),
                 bootargs: "console=ttyS0".to_string(),
                 speed_text: "1000000".to_string(),
@@ -436,7 +480,7 @@ impl Application for App {
             Message::LoadDemoHello => {
                 self.load_kind = LoadKind::System;
                 match demo_hello() {
-                    Ok(bytes) => self.send(Command::LoadSystem { bytes }),
+                    Ok(bytes) => self.send(Command::LoadSystem { bytes, disk: None }),
                     Err(e) => self.note = format!("Error: demo hello is corrupt: {e}"),
                 }
                 Task::none()
@@ -497,6 +541,54 @@ impl Application for App {
                 Task::none()
             }
             Message::KernelDialogFailed(why) => {
+                self.note = format!("Error: file dialog failed: {why}");
+                Task::none()
+            }
+            Message::DiskPathChanged(v) => {
+                self.disk_path = v;
+                Task::none()
+            }
+            Message::BrowseDisk => {
+                // Async task, same as the kernel dialog: the UI and
+                // the emulator thread keep going while it is open.
+                // The filter only suggests disk-looking files; the
+                // user can still pick anything via "All files".
+                cosmic::task::future(async move {
+                    use cosmic::dialog::file_chooser::{self, FileFilter};
+                    let disk_filter = FileFilter::new("Disk images")
+                        .glob("*.img")
+                        .glob("*.raw")
+                        .glob("*.bin");
+                    let dialog = file_chooser::open::Dialog::new()
+                        .title("Choose a disk image")
+                        .filter(disk_filter.clone())
+                        .filter(FileFilter::new("All files").glob("*"))
+                        .current_filter(disk_filter);
+                    match dialog.open_file().await {
+                        Ok(response) => match response.url().to_file_path() {
+                            Ok(path) => {
+                                Message::DiskFilePicked(Some(path.to_string_lossy().into_owned()))
+                            }
+                            Err(()) => Message::DiskDialogFailed(format!(
+                                "{} is not a local file",
+                                response.url()
+                            )),
+                        },
+                        Err(file_chooser::Error::Cancelled) => Message::DiskFilePicked(None),
+                        Err(why) => Message::DiskDialogFailed(format!("{why}")),
+                    }
+                })
+            }
+            Message::DiskFilePicked(picked) => {
+                // Cancelled: change nothing. Picked: fill the field
+                // only — the disk attaches on the next Load (see
+                // `apply_disk_path`).
+                if let Some(path) = picked {
+                    self.apply_disk_path(path);
+                }
+                Task::none()
+            }
+            Message::DiskDialogFailed(why) => {
                 self.note = format!("Error: file dialog failed: {why}");
                 Task::none()
             }
@@ -711,6 +803,25 @@ impl Application for App {
                 );
             }
         }
+        // Disk row (system-mode guests only — bare-metal ELF and
+        // Linux kernel alike; user mode has no bus). One shared
+        // field: the disk attaches at the next Load.
+        if matches!(self.load_kind, LoadKind::System | LoadKind::Kernel) {
+            load_column.push(
+                widget::row(vec![
+                    widget::text("Disk:").into(),
+                    widget::text_input("optional /path/to/disk.img", self.disk_path.as_str())
+                        .on_input(Message::DiskPathChanged)
+                        .width(Length::Fill)
+                        .into(),
+                    widget::button::text("Browse...")
+                        .on_press(Message::BrowseDisk)
+                        .into(),
+                ])
+                .spacing(8)
+                .into(),
+            );
+        }
         load_column.push(
             widget::row(vec![
                 widget::button::text("Load demo hello")
@@ -888,6 +999,7 @@ mod tests {
             load_kind: LoadKind::System,
             elf_path: String::new(),
             kernel_path: String::new(),
+            disk_path: String::new(),
             initrd_path: String::new(),
             bootargs: "console=ttyS0".to_string(),
             speed_text: "1000000".to_string(),
@@ -944,6 +1056,62 @@ mod tests {
         let _ = app.update(Message::KernelFilePicked(None));
         assert_eq!(app.kernel_path, "/typed/kernel");
         assert_eq!(app.note, "kept");
+    }
+
+    #[test]
+    fn disk_file_picked_fills_field_and_notes_boot_time() {
+        let mut app = test_app();
+        // A real file (1 KiB of zeroes): picking fills the field
+        // and notes the boot-time attach, but loads nothing — the
+        // disk only takes effect on the next Load.
+        let path =
+            std::env::temp_dir().join(format!("rv64-emu-gui-disk-{}.img", std::process::id()));
+        std::fs::write(&path, vec![0u8; 1024]).unwrap();
+        let picked = path.to_string_lossy().into_owned();
+        let load_kind_before = app.load_kind;
+        let _ = app.update(Message::DiskFilePicked(Some(picked.clone())));
+        assert_eq!(app.disk_path, picked);
+        assert_eq!(
+            app.load_kind, load_kind_before,
+            "picking a disk must not switch modes"
+        );
+        assert!(
+            app.note.contains("attaches on the next Load"),
+            "note must say the disk is boot-time only, note was: {}",
+            app.note
+        );
+        assert!(!app.note.starts_with("Error"), "note was: {}", app.note);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn disk_dialog_cancelled_changes_nothing() {
+        let mut app = test_app();
+        app.disk_path = "/typed/disk.img".to_string();
+        app.note = "kept".to_string();
+        let _ = app.update(Message::DiskFilePicked(None));
+        assert_eq!(app.disk_path, "/typed/disk.img");
+        assert_eq!(app.note, "kept");
+    }
+
+    #[test]
+    fn load_with_missing_disk_reports_error() {
+        let mut app = test_app();
+        app.load_kind = LoadKind::System;
+        // The disk is read before the program, so a missing disk
+        // reports first — same validation as the other path fields.
+        let missing = std::env::temp_dir()
+            .join(format!("rv64-emu-gui-nope-disk-{}.img", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        app.disk_path = missing.clone();
+        let _ = app.update(Message::LoadFromPaths);
+        assert!(
+            app.note.starts_with("Error: cannot read"),
+            "note was: {}",
+            app.note
+        );
+        assert!(app.note.contains(&missing), "note was: {}", app.note);
     }
 
     #[test]

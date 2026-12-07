@@ -130,16 +130,23 @@ pub enum Command {
         bytes: Vec<u8>,
         argv: Vec<String>,
     },
-    /// Load a bare-metal ELF on the full machine.
+    /// Load a bare-metal ELF on the full machine. `disk`, when
+    /// present, is a raw disk image attached to virtio-blk (slot 0)
+    /// before the load — exactly the CLI `--disk` path. The guest
+    /// probes the disk at boot, so a disk only ever takes effect at
+    /// load time, never hot-swapped into a running guest.
     LoadSystem {
         bytes: Vec<u8>,
+        disk: Option<Vec<u8>>,
     },
     /// Load a Linux kernel (ELF vmlinux or flat Image), optional
-    /// initrd, kernel command line.
+    /// initrd, kernel command line. `disk` is the same boot-time
+    /// virtio-blk image as in [`Command::LoadSystem`].
     LoadKernel {
         kernel: Vec<u8>,
         initrd: Option<Vec<u8>>,
         bootargs: String,
+        disk: Option<Vec<u8>>,
     },
     Run,
     Pause,
@@ -199,11 +206,13 @@ enum LoadSpec {
     },
     System {
         bytes: Vec<u8>,
+        disk: Option<Vec<u8>>,
     },
     Kernel {
         kernel: Vec<u8>,
         initrd: Option<Vec<u8>>,
         bootargs: String,
+        disk: Option<Vec<u8>>,
     },
 }
 
@@ -458,8 +467,11 @@ impl ThreadState {
                     }
                 }
             }
-            LoadSpec::System { bytes } => {
+            LoadSpec::System { bytes, disk } => {
                 let mut emu = SystemEmulator::with_default_ram();
+                if let Some(image) = disk {
+                    emu.load_disk(image.clone());
+                }
                 match emu.load_elf(bytes) {
                     Ok(_) => Some(Loaded::System(emu)),
                     Err(e) => {
@@ -472,8 +484,12 @@ impl ThreadState {
                 kernel,
                 initrd,
                 bootargs,
+                disk,
             } => {
                 let mut emu = SystemEmulator::with_default_ram();
+                if let Some(image) = disk {
+                    emu.load_disk(image.clone());
+                }
                 match emu.load_linux_kernel(kernel, initrd.as_deref(), bootargs) {
                     Ok(_) => Some(Loaded::System(emu)),
                     Err(e) => {
@@ -543,18 +559,20 @@ impl ThreadState {
             Command::LoadUser { bytes, argv } => {
                 self.do_load(LoadSpec::User { bytes, argv }, tx);
             }
-            Command::LoadSystem { bytes } => {
-                self.do_load(LoadSpec::System { bytes }, tx);
+            Command::LoadSystem { bytes, disk } => {
+                self.do_load(LoadSpec::System { bytes, disk }, tx);
             }
             Command::LoadKernel {
                 kernel,
                 initrd,
                 bootargs,
+                disk,
             } => self.do_load(
                 LoadSpec::Kernel {
                     kernel,
                     initrd,
                     bootargs,
+                    disk,
                 },
                 tx,
             ),
@@ -777,6 +795,7 @@ mod tests {
         let (tx, rx) = spawn_emulator();
         tx.send(Command::LoadSystem {
             bytes: demo_hello_bytes(),
+            disk: None,
         })
         .unwrap();
         let loaded = collect_until(&rx, Duration::from_secs(5), |e| {
@@ -974,6 +993,7 @@ mod tests {
         let (tx, rx) = spawn_emulator();
         tx.send(Command::LoadSystem {
             bytes: demo_hello_bytes(),
+            disk: None,
         })
         .unwrap();
         collect_until(&rx, Duration::from_secs(5), |e| {
@@ -997,5 +1017,108 @@ mod tests {
         // One pixel: B=0x11, G=0x22, R=0x33, X=0x44 -> R=0x33, G=0x22, B=0x11, A=255.
         let frame = xrgb_to_rgba(1, 1, &[0x11, 0x22, 0x33, 0x44]);
         assert_eq!(frame.rgba, vec![0x33, 0x22, 0x11, 255]);
+    }
+
+    /// Drive `do_load` directly (same-module test) so the blk
+    /// device state can be inspected: a disk image must land on
+    /// virtio-blk slot 0 with capacity = image bytes / 512.
+    fn load_state(spec: LoadSpec) -> (ThreadState, Vec<Event>) {
+        let (tx, rx) = mpsc::channel::<Event>();
+        let mut state = ThreadState::new();
+        state.do_load(spec, &tx);
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        (state, events)
+    }
+
+    fn blk_state(state: &mut ThreadState) -> (u64, usize) {
+        let Loaded::System(emu) = state.loaded.as_mut().expect("guest must be loaded") else {
+            panic!("expected a system-mode guest");
+        };
+        let blk = emu.cpu.bus.inner().virtio[0]
+            .blk
+            .as_ref()
+            .expect("slot 0 must be a virtio-blk device");
+        (blk.capacity_sectors, blk.disk.len())
+    }
+
+    #[test]
+    fn load_system_with_disk_attaches_virtio_blk() {
+        let image = vec![0xabu8; 2048];
+        let (mut state, events) = load_state(LoadSpec::System {
+            bytes: demo_hello_bytes(),
+            disk: Some(image),
+        });
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Loaded {
+                    mode: EmuMode::System,
+                    ..
+                }
+            )),
+            "expected Loaded(system), got {events:?}"
+        );
+        assert_eq!(blk_state(&mut state), (4, 2048), "2 KiB image = 4 sectors");
+    }
+
+    #[test]
+    fn load_system_without_disk_leaves_blk_empty() {
+        let (mut state, events) = load_state(LoadSpec::System {
+            bytes: demo_hello_bytes(),
+            disk: None,
+        });
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Loaded {
+                    mode: EmuMode::System,
+                    ..
+                }
+            )),
+            "expected Loaded(system), got {events:?}"
+        );
+        assert_eq!(blk_state(&mut state), (0, 0), "no disk = zero capacity");
+    }
+
+    #[test]
+    fn system_demo_hello_with_disk_still_exits_zero() {
+        // The no-disk demo-hello test above proves the empty case;
+        // this one proves a disk attached at load does not disturb
+        // the boot: same three lines, same exit 0.
+        let (tx, rx) = spawn_emulator();
+        tx.send(Command::LoadSystem {
+            bytes: demo_hello_bytes(),
+            disk: Some(vec![0u8; 4096]),
+        })
+        .unwrap();
+        let loaded = collect_until(&rx, Duration::from_secs(5), |e| {
+            matches!(e, Event::Loaded { .. })
+        });
+        assert!(
+            loaded.iter().any(|e| matches!(
+                e,
+                Event::Loaded {
+                    mode: EmuMode::System,
+                    ..
+                }
+            )),
+            "expected Loaded(system), got {loaded:?}"
+        );
+        tx.send(Command::Run).unwrap();
+        let events = collect_until(&rx, Duration::from_secs(5), |e| {
+            matches!(e, Event::Finished { .. })
+        });
+        assert!(
+            has_finished_with_code(&events, 0),
+            "expected Finished(0), got {events:?}"
+        );
+        assert_eq!(
+            output_text(&events),
+            b"hello from rv64emu\r\nsbi: hello\r\ndbcn: hello\r\n",
+            "disk must not change the demo hello output"
+        );
     }
 }
