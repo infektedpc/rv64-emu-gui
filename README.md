@@ -31,9 +31,13 @@ and runs; the dialog click itself is his check.
   virtio-blk when the program is loaded (boot-time only: the guest probes
   the disk at boot, so it cannot be hot-swapped into a running
   guest). Empty means no disk, exactly as before.
-- **Run / Pause / Step / Reset** drive the guest; **Speed** is the
+- **Run / Pause / Step / Reset / Stop** drive the guest; **Speed** is the
   approximate instructions-per-second target (0 = unpaced);
   **Budget** auto-pauses after that many retired instructions.
+  **Stop** halts the guest and clears everything back to a clean
+  slate — fields, terminal, display, registers, memory — so
+  another program can be tried. Safe with nothing loaded and
+  safe twice.
 - Terminal input goes to the guest UART in system mode. In user
   mode guest stdin is not wired (the syscall bridge reads host
   stdin directly) — input is dropped with a note.

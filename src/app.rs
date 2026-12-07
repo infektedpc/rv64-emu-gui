@@ -4,8 +4,10 @@
 //! ([`crate::emu_thread`]); this UI polls its event channel on a
 //! 50 ms timer subscription and renders:
 //!
-//! * Run / Pause / Step / Reset + speed + instruction budget +
-//!   status line (step 2),
+//! * Run / Pause / Step / Reset / Stop + speed + instruction
+//!   budget + status line (step 2). Stop halts the guest and
+//!   clears everything back to a clean slate (fields, terminal,
+//!   frame, loaded state) so another program can be tried.
 //! * UART terminal + text input + on-screen keys (step 3),
 //! * guest display (framebuffer / virtio-gpu scanout) with
 //!   click/drag touch and an armable virtio-input keyboard (step 4),
@@ -61,6 +63,10 @@ pub enum Message {
     Pause,
     Step,
     Reset,
+    /// Halt the guest and clear everything back to a clean slate
+    /// (fields, terminal, frame, loaded state) so another program
+    /// can be tried. Safe with nothing loaded and safe twice.
+    Stop,
     LoadDemoHello,
     /// Load the program named in the path fields (Enter in a path
     /// field). There is no Load button anymore: Browse... picks a
@@ -256,6 +262,21 @@ impl App {
                 };
                 false
             }
+            Event::Stopped => {
+                // The thread's reply to Command::Stop. It arrives
+                // after any output already queued, so clearing here
+                // wipes stale output that was in flight when Stop
+                // was pressed. Fields were already cleared in the
+                // Stop handler itself — do NOT clear them here: the
+                // user may have typed a new path while the reply
+                // was in flight, and wiping it would be wrong.
+                self.loaded_mode = None;
+                self.status = StatusSnapshot::unloaded();
+                self.terminal.clear();
+                self.frame = None;
+                self.note = "Stopped. Emulator cleared — load another program.".to_string();
+                false
+            }
         }
     }
 
@@ -366,6 +387,31 @@ impl App {
     fn apply_elf_path(&mut self, path: String) {
         self.elf_path = path;
         self.load_from_paths();
+    }
+
+    /// Clear everything back to the app-startup slate after a Stop
+    /// (the thread does the same on its side when it handles
+    /// `Command::Stop`): the loaded program is forgotten, the
+    /// terminal and display are wiped, and every program path
+    /// field is emptied — including the disk field, so no stale
+    /// disk attaches to the next load. Speed / budget are settings,
+    /// not program state, and the load-kind selection is left
+    /// alone, so both survive a Stop.
+    fn stop_cleanup(&mut self) {
+        self.loaded_mode = None;
+        self.status = StatusSnapshot::unloaded();
+        self.terminal.clear();
+        self.terminal_input.clear();
+        self.frame = None;
+        self.elf_path.clear();
+        self.kernel_path.clear();
+        self.disk_path.clear();
+        self.initrd_path.clear();
+        self.bootargs = "console=ttyS0".to_string();
+        self.display_pressed = false;
+        self.display_keyboard_armed = false;
+        self.last_display_point = None;
+        self.note = "Stopped. Emulator cleared — load another program.".to_string();
     }
 
     /// Map a host key to a Linux input key code (evdev) for
@@ -504,6 +550,17 @@ impl Application for App {
             }
             Message::Reset => {
                 self.send(Command::Reset);
+                Task::none()
+            }
+            Message::Stop => {
+                // Halt the thread first, then clear the UI to the
+                // startup slate; the thread's Event::Stopped reply
+                // clears the terminal / frame again on arrival, so
+                // stale output already in flight cannot come back.
+                // Safe with nothing loaded and safe twice: the
+                // thread always replies and never errors on Stop.
+                self.send(Command::Stop);
+                self.stop_cleanup();
                 Task::none()
             }
             Message::LoadDemoHello => {
@@ -770,6 +827,7 @@ impl Application for App {
             widget::button::text("Reset")
                 .on_press(Message::Reset)
                 .into(),
+            widget::button::text("Stop").on_press(Message::Stop).into(),
             widget::text(self.status.status_line()).into(),
         ])
         .spacing(8);
@@ -1307,5 +1365,159 @@ mod tests {
         assert!(decode_base64("AB=C").is_err(), "padding in the middle");
         assert_eq!(decode_base64("aGVsbG8=").unwrap(), b"hello");
         assert_eq!(decode_base64("aGVs\nbG8=").unwrap(), b"hello");
+    }
+
+    /// A loaded-looking app for Stop tests: a program is loaded
+    /// and running, the terminal has output, every path field is
+    /// filled, and the display keyboard is armed.
+    fn loaded_app() -> App {
+        let mut app = test_app();
+        app.loaded_mode = Some(EmuMode::System);
+        app.status = StatusSnapshot {
+            loaded: true,
+            running: true,
+            pc: 0x8020_0000,
+            privilege: "M".to_string(),
+            cycles: 42,
+            instret: 42,
+            halted: false,
+            exit_code: None,
+            regs: [7; 32],
+        };
+        app.terminal = "old guest output".to_string();
+        app.terminal_input = "half typed".to_string();
+        app.frame = Some((1, 1, ImageHandle::from_rgba(1, 1, vec![0u8; 4])));
+        app.elf_path = "/some/program.elf".to_string();
+        app.kernel_path = "/some/vmlinux".to_string();
+        app.disk_path = "/some/disk.img".to_string();
+        app.initrd_path = "/some/initrd".to_string();
+        app.bootargs = "custom args".to_string();
+        app.display_keyboard_armed = true;
+        app.display_pressed = true;
+        app.note = "running".to_string();
+        app
+    }
+
+    #[test]
+    fn stop_clears_fields_terminal_frame_and_loaded_state() {
+        let mut app = loaded_app();
+        let _ = app.update(Message::Stop);
+        assert_eq!(app.loaded_mode, None, "loaded program must be forgotten");
+        assert!(!app.status.loaded, "status must go back to unloaded");
+        assert_eq!(app.status.pc, 0, "registers/pc must be cleared");
+        assert_eq!(app.status.regs, [0; 32], "registers must be cleared");
+        assert!(app.terminal.is_empty(), "terminal must be cleared");
+        assert!(
+            app.terminal_input.is_empty(),
+            "terminal input must be cleared"
+        );
+        assert!(app.frame.is_none(), "display frame must be cleared");
+        assert!(app.elf_path.is_empty(), "ELF path must be cleared");
+        assert!(app.kernel_path.is_empty(), "kernel path must be cleared");
+        assert!(app.disk_path.is_empty(), "disk path must be cleared");
+        assert!(app.initrd_path.is_empty(), "initrd path must be cleared");
+        assert_eq!(
+            app.bootargs, "console=ttyS0",
+            "bootargs must reset to the startup default"
+        );
+        assert!(!app.display_keyboard_armed, "display keyboard must disarm");
+        assert!(!app.display_pressed, "display press must release");
+        assert_eq!(
+            app.note, "Stopped. Emulator cleared — load another program.",
+            "note was: {}",
+            app.note
+        );
+        // Speed / budget are settings, not program state: untouched.
+        assert_eq!(app.speed_text, "1000000");
+    }
+
+    #[test]
+    fn stop_with_nothing_loaded_is_noop() {
+        let mut app = test_app();
+        let _ = app.update(Message::Stop);
+        assert_eq!(app.loaded_mode, None);
+        assert!(!app.status.loaded);
+        assert!(app.terminal.is_empty());
+        assert!(
+            !app.note.starts_with("Error"),
+            "Stop with nothing loaded must not error, note was: {}",
+            app.note
+        );
+        assert_eq!(
+            app.note, "Stopped. Emulator cleared — load another program.",
+            "note was: {}",
+            app.note
+        );
+    }
+
+    #[test]
+    fn stop_twice_is_safe() {
+        let mut app = loaded_app();
+        let _ = app.update(Message::Stop);
+        let _ = app.update(Message::Stop);
+        assert_eq!(app.loaded_mode, None);
+        assert!(!app.status.loaded);
+        assert!(app.terminal.is_empty());
+        assert!(app.elf_path.is_empty());
+        assert_eq!(
+            app.note, "Stopped. Emulator cleared — load another program.",
+            "note was: {}",
+            app.note
+        );
+    }
+
+    #[test]
+    fn fresh_load_after_stop_works_with_no_stale_disk() {
+        let mut app = test_app();
+        app.load_kind = LoadKind::System;
+        // A readable program and a missing disk: if Stop failed to
+        // clear the disk field, the load below would fail reading
+        // the stale disk before ever touching the program.
+        let path =
+            std::env::temp_dir().join(format!("rv64-emu-gui-stop-{}.elf", std::process::id()));
+        std::fs::write(&path, b"\x7fELF junk, not a real program").unwrap();
+        app.elf_path = path.to_string_lossy().into_owned();
+        app.disk_path = std::env::temp_dir()
+            .join(format!("rv64-emu-gui-nope-stop-{}.img", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        let _ = app.update(Message::Stop);
+        assert!(app.disk_path.is_empty(), "Stop must clear the disk field");
+        assert!(app.elf_path.is_empty(), "Stop must clear the ELF field");
+        // Try another one, as Joel would: re-pick the program.
+        app.elf_path = path.to_string_lossy().into_owned();
+        let _ = app.update(Message::Load);
+        assert!(
+            !app.note.starts_with("Error"),
+            "fresh load after Stop must not trip on a stale disk, note was: {}",
+            app.note
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn stopped_event_clears_terminal_and_loaded_state_but_not_fields() {
+        let mut app = loaded_app();
+        // Stale output already in flight when Stop was pressed,
+        // then the thread's Stopped reply arrives: the output must
+        // be wiped, but a path typed after the Stop press must
+        // survive (the reply must not clear fields).
+        app.elf_path = "/typed/after-stop.elf".to_string();
+        assert!(app.apply_event(Event::Output(b"stale bytes".to_vec())));
+        assert!(app.terminal.contains("stale bytes"));
+        assert!(!app.apply_event(Event::Stopped));
+        assert!(app.terminal.is_empty(), "Stopped must wipe stale output");
+        assert_eq!(app.loaded_mode, None);
+        assert!(!app.status.loaded);
+        assert!(app.frame.is_none());
+        assert_eq!(
+            app.elf_path, "/typed/after-stop.elf",
+            "Stopped must not wipe a path typed after the press"
+        );
+        assert_eq!(
+            app.note, "Stopped. Emulator cleared — load another program.",
+            "note was: {}",
+            app.note
+        );
     }
 }

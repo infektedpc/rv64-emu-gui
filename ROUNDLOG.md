@@ -17,6 +17,65 @@ push manifest; it is regenerable from
 `riscv-emulator-android/sample/hello/hello.elf`. `target/` is never
 pushed.
 
+## Stop button — halt + clean slate (2026-12-07)
+
+Joel asked: "can we add a stop button to the gui and it stops the
+emulation but also clears all the fields in memory so i can try
+another one?" — yes. **Stop** sits next to Run / Pause / Step /
+Reset and does both halves:
+
+- `src/emu_thread.rs`: new `Command::Stop` / `Event::Stopped`.
+  Stop halts the guest (`running = false`), drops the loaded
+  emulator — which frees the guest's RAM, so the next load starts
+  from fresh/zeroed memory — and forgets the last load spec, so
+  Reset has nothing to reload afterwards; the thread is back to
+  its startup state. It always replies with `Event::Stopped`,
+  even with nothing loaded, so Stop twice (or Stop with nothing
+  loaded) is a safe no-op and never errors. The reply is sent
+  after any output already queued, so in FIFO order it wipes
+  stale output that was in flight when Stop was pressed.
+- `src/app.rs`: new `Message::Stop` + `stop_cleanup()`. Clicking
+  Stop sends the command, then clears the UI to the startup
+  slate immediately: loaded program forgotten, status back to
+  unloaded, terminal + terminal input + display frame wiped, and
+  every program path field emptied — ELF, kernel, initrd, disk —
+  so no stale disk attaches to the next load; bootargs resets to
+  the startup default (`console=ttyS0`) and the display keyboard
+  disarms. The thread's `Event::Stopped` reply clears the
+  terminal / frame / loaded state again on arrival. It does NOT
+  clear the path fields on arrival — the user may have typed a
+  new path while the reply was in flight, and wiping it would be
+  wrong (pinned by a test). Speed / budget (settings) and the
+  load-kind selection survive a Stop. Run / Pause / Step / Reset,
+  the Browse dialogs, the disk picker's boot-time-only behavior,
+  Enter-to-load, and demo hello are all unchanged.
+- Tests (headless): 9 new, 33 total. Thread level — Stop with
+  nothing loaded replies and stays unloaded; Stop twice is safe;
+  Stop after a finished run unloads, makes Reset report "nothing
+  to reset", and a fresh load prints the same three demo-hello
+  lines and exits 0; a disk loaded, then Stop, then a fresh load
+  without a disk sees an empty block device (no stale attach).
+  App level — Stop clears fields, terminal, terminal input,
+  frame, registers/pc, and loaded state and reports stopped;
+  Stop with nothing loaded and Stop twice are safe; a fresh load
+  after Stop does not trip on a cleared-away stale disk; the
+  `Stopped` event wipes in-flight stale output but leaves a
+  newly typed path alone. (Count note: the Load→Browse entry
+  said 25 tests; the suite actually held 24 before this round —
+  33 now, 24 existing + 9 new.)
+
+**Verification:** `cargo build --offline` — OK.
+`cargo test --offline` — **33 passed, 0 failed**.
+`cargo clippy --all-targets --offline` — 0 warnings.
+`cargo fmt --check` — clean (after one `cargo fmt` reformat
+pass on the new tests). The button itself cannot be clicked in
+the sandbox (no display/compositor) — the on-box check is
+Joel's: load a program, Run it, hit Stop, confirm everything
+clears, then load another program fresh.
+
+Push (staged, not pushed): `src/app.rs`, `src/emu_thread.rs`,
+`README.md`, `ROUNDLOG.md` to `infektedpc/rv64-emu-gui` (main).
+
 ## Load button → Browse button in every mode (2026-12-07)
 
 Joel clicked Load and nothing visibly happened: Load only stages

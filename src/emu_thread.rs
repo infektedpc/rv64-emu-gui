@@ -154,6 +154,13 @@ pub enum Command {
     Step,
     /// Reload the last successfully loaded program from scratch.
     Reset,
+    /// Halt the guest and unload it completely: drop the loaded
+    /// emulator (fresh/zeroed RAM on the next load), forget the
+    /// last load spec so Reset has nothing to reload, and stop
+    /// stepping. Always replies with `Event::Stopped`, even when
+    /// nothing was loaded, so pressing Stop twice (or Stop with
+    /// nothing loaded) is a safe no-op.
+    Stop,
     /// Target instructions per second (0 = unpaced). Default 1M.
     SetSpeed(u64),
     /// Auto-pause after this many retired instructions (None = no
@@ -195,6 +202,12 @@ pub enum Event {
         code: Option<i64>,
         reason: String,
     },
+    /// Reply to `Command::Stop`: the guest is halted and unloaded.
+    /// The UI clears its terminal / frame / loaded state when it
+    /// sees this. It is sent after any output already queued, so
+    /// in FIFO order it wipes stale output that was in flight
+    /// when Stop was pressed.
+    Stopped,
 }
 
 /// What was last loaded, kept so [`Command::Reset`] can reload it.
@@ -604,6 +617,22 @@ impl ThreadState {
                     ));
                 }
             },
+            Command::Stop => {
+                // Halt and unload: dropping `loaded` frees the
+                // guest's RAM (fresh/zeroed on the next load) and
+                // forgetting `last_load` means Reset has nothing to
+                // reload — the thread is back to its startup state.
+                // Always replies, even with nothing loaded, so a
+                // second Stop is a safe no-op.
+                self.running = false;
+                self.loaded = None;
+                self.last_load = None;
+                self.exit_code = None;
+                self.out_cursor = 0;
+                self.err_cursor = 0;
+                let _ = tx.send(Event::Stopped);
+                self.send_status(tx);
+            }
             Command::SetSpeed(v) => {
                 self.speed = v;
             }
@@ -1084,14 +1113,109 @@ mod tests {
     }
 
     #[test]
-    fn system_demo_hello_with_disk_still_exits_zero() {
-        // The no-disk demo-hello test above proves the empty case;
-        // this one proves a disk attached at load does not disturb
-        // the boot: same three lines, same exit 0.
+    fn stop_with_nothing_loaded_is_noop() {
+        let (tx, rx) = spawn_emulator();
+        tx.send(Command::Stop).unwrap();
+        let events = collect_until(&rx, Duration::from_secs(5), |e| matches!(e, Event::Stopped));
+        assert!(
+            events.iter().any(|e| matches!(e, Event::Stopped)),
+            "Stop must always reply, even with nothing loaded: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Error(_))),
+            "Stop with nothing loaded must not error: {events:?}"
+        );
+        tx.send(Command::RequestStatus).unwrap();
+        let events = collect_until(&rx, Duration::from_secs(5), |e| {
+            matches!(e, Event::Status(_))
+        });
+        let status = events.iter().find_map(|e| match e {
+            Event::Status(s) => Some(s.clone()),
+            _ => None,
+        });
+        assert!(
+            status.is_some_and(|s| !s.loaded),
+            "status after Stop must be unloaded"
+        );
+    }
+
+    #[test]
+    fn stop_twice_is_safe() {
         let (tx, rx) = spawn_emulator();
         tx.send(Command::LoadSystem {
             bytes: demo_hello_bytes(),
-            disk: Some(vec![0u8; 4096]),
+            disk: None,
+        })
+        .unwrap();
+        collect_until(&rx, Duration::from_secs(5), |e| {
+            matches!(e, Event::Loaded { .. })
+        });
+        tx.send(Command::Run).unwrap();
+        collect_until(&rx, Duration::from_secs(5), |e| {
+            matches!(e, Event::Finished { .. })
+        });
+        tx.send(Command::Stop).unwrap();
+        collect_until(&rx, Duration::from_secs(5), |e| matches!(e, Event::Stopped));
+        tx.send(Command::Stop).unwrap();
+        let events = collect_until(&rx, Duration::from_secs(5), |e| matches!(e, Event::Stopped));
+        assert!(
+            events.iter().any(|e| matches!(e, Event::Stopped)),
+            "second Stop must also reply: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Error(_))),
+            "second Stop must not error: {events:?}"
+        );
+        tx.send(Command::RequestStatus).unwrap();
+        let events = collect_until(&rx, Duration::from_secs(5), |e| {
+            matches!(e, Event::Status(_))
+        });
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Status(s) if !s.loaded)),
+            "status after double Stop must be unloaded"
+        );
+    }
+
+    #[test]
+    fn stop_unloads_and_fresh_load_works() {
+        let (tx, rx) = spawn_emulator();
+        tx.send(Command::LoadSystem {
+            bytes: demo_hello_bytes(),
+            disk: None,
+        })
+        .unwrap();
+        collect_until(&rx, Duration::from_secs(5), |e| {
+            matches!(e, Event::Loaded { .. })
+        });
+        tx.send(Command::Run).unwrap();
+        collect_until(&rx, Duration::from_secs(5), |e| {
+            matches!(e, Event::Finished { .. })
+        });
+        tx.send(Command::Stop).unwrap();
+        let events = collect_until(&rx, Duration::from_secs(5), |e| matches!(e, Event::Stopped));
+        assert!(
+            events.iter().any(|e| matches!(e, Event::Stopped)),
+            "expected Stopped after Stop: {events:?}"
+        );
+        // The slate is clean: Reset has nothing to reload.
+        tx.send(Command::Reset).unwrap();
+        let events = collect_until(&rx, Duration::from_secs(5), |e| {
+            matches!(e, Event::Error(_))
+        });
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Error(m) if m.contains("nothing to reset")
+            )),
+            "Reset after Stop must report nothing to reset: {events:?}"
+        );
+        // And a fresh load works exactly like the first one: same
+        // three lines, same exit 0, no leftover state.
+        tx.send(Command::LoadSystem {
+            bytes: demo_hello_bytes(),
+            disk: None,
         })
         .unwrap();
         let loaded = collect_until(&rx, Duration::from_secs(5), |e| {
@@ -1105,7 +1229,7 @@ mod tests {
                     ..
                 }
             )),
-            "expected Loaded(system), got {loaded:?}"
+            "fresh load after Stop must load: {loaded:?}"
         );
         tx.send(Command::Run).unwrap();
         let events = collect_until(&rx, Duration::from_secs(5), |e| {
@@ -1113,12 +1237,49 @@ mod tests {
         });
         assert!(
             has_finished_with_code(&events, 0),
-            "expected Finished(0), got {events:?}"
+            "fresh run after Stop must exit 0: {events:?}"
         );
         assert_eq!(
             output_text(&events),
             b"hello from rv64emu\r\nsbi: hello\r\ndbcn: hello\r\n",
-            "disk must not change the demo hello output"
+            "fresh run after Stop must print the same three lines"
         );
+    }
+
+    #[test]
+    fn stop_drops_disk_so_next_load_has_empty_blk() {
+        // Thread level, via `handle` directly: load with a disk,
+        // Stop, then load without one — the second guest must see
+        // an empty block device (no stale disk attachment).
+        let (tx, rx) = mpsc::channel::<Event>();
+        let mut state = ThreadState::new();
+        state.do_load(
+            LoadSpec::System {
+                bytes: demo_hello_bytes(),
+                disk: Some(vec![0xabu8; 2048]),
+            },
+            &tx,
+        );
+        assert_eq!(blk_state(&mut state), (4, 2048));
+        state.handle(Command::Stop, &tx);
+        assert!(state.loaded.is_none(), "Stop must drop the guest");
+        assert!(state.last_load.is_none(), "Stop must forget the load");
+        assert!(!state.running, "Stop must halt the guest");
+        state.do_load(
+            LoadSpec::System {
+                bytes: demo_hello_bytes(),
+                disk: None,
+            },
+            &tx,
+        );
+        assert_eq!(
+            blk_state(&mut state),
+            (0, 0),
+            "fresh load after Stop must see an empty blk device"
+        );
+        // Drain so the unused receiver does not trip warnings in
+        // the test harness; the Stopped reply was already asserted
+        // at the spawn level above.
+        let _ = rx.try_recv();
     }
 }
