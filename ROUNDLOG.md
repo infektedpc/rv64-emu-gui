@@ -500,3 +500,55 @@ Load a kernel, confirm the guest sees the disk.
 
 Push (staged, not pushed): `src/app.rs`, `src/emu_thread.rs`,
 `README.md`, `ROUNDLOG.md` to `infektedpc/rv64-emu-gui` (main).
+
+## Display window (2026-12-07)
+
+Joel asked: "can we make the display part its own window?" — yes
+now, as a real second window, not a fake. libcosmic at this pin
+does support true multi-window (`Application::view_window`,
+`window::open` / `window::close`, `close_events` — the pattern
+from libcosmic's own `examples/multi-window`); it just needs the
+`"multi-window"` feature, which the GUI now enables
+(`default-features = false` had left it off).
+
+- `Cargo.toml`: libcosmic features gained `"multi-window"`.
+- `src/app.rs`: the display moved out of the main window into its
+  own server-decorated window (`window::Settings` 1024×768,
+  min 320×240, resizable, KWin draws the frame on Plasma/Wayland,
+  so it moves, resizes and closes like QEMU's GTK display
+  window). It opens automatically at startup (`init`); the main
+  window keeps the controls, speed/budget, load sections,
+  terminal + input, and registers, and shows a Display row with
+  the resolution and a **Show / Hide display** button. The
+  display window renders the LIVE framebuffer (same frames the
+  embedded panel showed, filling the window, `ContentFit::Contain`)
+  with the same click/drag touch and **Keyboard → guest** toggle,
+  in all three modes — including the no-frame placeholder text
+  with nothing loaded or in user mode. Closing it (button or WM
+  close) never touches the emulator: the guest keeps running, the
+  keyboard disarms, and the button flips back to "Show display"
+  for a fresh reopen (tracked via the `close_events`
+  subscription; a close for any other window is ignored). The
+  title is set on open ("RV64 Emulator — Display"). Stop still
+  wipes the frame but leaves the window open. No fake controls:
+  the button really opens/closes a window, and the window really
+  shows the guest's frames.
+- Tests (headless): 7 new, 40 total. Toggle opens then closes
+  then reopens with a fresh id; the opened/closed messages set /
+  clear state; a close for another window is ignored; closing
+  (either path) disarms the keyboard and releases the press; Stop
+  keeps the window open while clearing the frame; both views
+  build headless in the frame and no-frame branches.
+
+**Verification:** `cargo build --offline` — OK.
+`cargo test --offline` — **40 passed, 0 failed** (33 existing + 7
+new). `cargo clippy --all-targets --offline` — 0 warnings.
+`cargo fmt --check` — clean (after one `cargo fmt` reformat
+pass on the new tests). The window itself cannot be seen in
+the sandbox (no display/compositor) — the on-box check is Joel's:
+launch the GUI, confirm a second Display window appears, move /
+resize / close it, reopen it with Show display, confirm the
+guest's frames keep updating in it.
+
+Push (staged, not pushed): `Cargo.toml`, `src/app.rs`,
+`README.md`, `ROUNDLOG.md` to `infektedpc/rv64-emu-gui` (main).

@@ -9,7 +9,8 @@ Linux. Wayland only (no X11) — same libcosmic pin as Pluto, minus the
 Steps 1–5 are done (see `ROUNDLOG.md`): app shell, emulator thread
 with Run / Pause / Step / Reset + speed + instruction budget + status
 line, UART terminal with input, guest display (framebuffer /
-virtio-gpu scanout) with touch + keyboard, registers panel, demo
+virtio-gpu scanout) with touch + keyboard in its own window (see
+below), registers panel, demo
 hello, and file loading via path fields with a **Browse...** button
 in every load section that opens the system file dialog
 (libcosmic xdg-portal chooser — the native KDE dialog on
@@ -41,6 +42,14 @@ and runs; the dialog click itself is his check.
 - Terminal input goes to the guest UART in system mode. In user
   mode guest stdin is not wired (the syscall bridge reads host
   stdin directly) — input is dropped with a note.
+- The guest display lives in its own window (opened at startup,
+  like QEMU's separate display window): the live framebuffer /
+  virtio-gpu scanout, 1024×768 by default, movable and resizable.
+  The main window shows the display resolution and a **Show /
+  Hide display** button — closing the display window (button or
+  WM close) leaves the emulator running, and the button reopens
+  it. With nothing loaded, or in user mode, the display window
+  shows the no-frame state.
 - Click the display to send touch; drag to send relative motion.
   **Keyboard → guest** arms host-key forwarding to virtio-input
   (letters, digits, Enter, Esc, Tab, Backspace, arrows, Space).

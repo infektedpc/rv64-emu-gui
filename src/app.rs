@@ -10,7 +10,11 @@
 //!   frame, loaded state) so another program can be tried.
 //! * UART terminal + text input + on-screen keys (step 3),
 //! * guest display (framebuffer / virtio-gpu scanout) with
-//!   click/drag touch and an armable virtio-input keyboard (step 4),
+//!   click/drag touch and an armable virtio-input keyboard (step 4)
+//!   — the display lives in its own window (opened at startup,
+//!   reopenable from the main window), like QEMU's separate GTK
+//!   display window; the main window keeps the controls, terminal
+//!   and registers.
 //! * registers panel + demo hello + file loading via path fields
 //!   (step 5).
 //!
@@ -34,10 +38,10 @@
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
-use cosmic::app::{Core, Task};
+use cosmic::app::{ApplicationExt, Core, Task};
 use cosmic::iced::widget::image::Handle as ImageHandle;
 use cosmic::iced::widget::scrollable::{snap_to, RelativeOffset};
-use cosmic::iced::{event, keyboard, Length, Point};
+use cosmic::iced::{event, keyboard, window, Length, Point};
 use cosmic::widget::{self, Id as WidgetId};
 use cosmic::{Application, Element};
 
@@ -117,6 +121,16 @@ pub enum Message {
     DisplayMoved(Point),
     /// Arm / disarm forwarding host keyboard input to virtio-input.
     ToggleDisplayKeyboard,
+    /// Show the display window, or hide (close) it when open. The
+    /// emulator keeps running either way; the button flips back to
+    /// "Show display" when the window is closed from the WM too.
+    ToggleDisplayWindow,
+    /// The display window finished opening (from the `window::open`
+    /// task started in `init` / `ToggleDisplayWindow`).
+    DisplayWindowOpened(window::Id),
+    /// The display window was closed (from the `close_events`
+    /// subscription). Only the matching id clears the state.
+    DisplayWindowClosed(window::Id),
 }
 
 const TERMINAL_SCROLL_ID: &str = "terminal-scroll";
@@ -204,6 +218,10 @@ pub struct App {
     display_pressed: bool,
     last_display_point: Option<Point>,
     display_keyboard_armed: bool,
+    /// The display window's id while it is open (None = closed).
+    /// The live framebuffer is rendered there, never in the main
+    /// window; the emulator keeps running when it is closed.
+    display_window: Option<window::Id>,
 }
 
 impl App {
@@ -445,6 +463,74 @@ impl App {
             keyboard::Key::Unidentified => None,
         }
     }
+
+    /// Settings for the display window: a real server-decorated
+    /// window (KWin draws the frame on Plasma/Wayland, so it can
+    /// be moved, resized and closed like QEMU's GTK display
+    /// window), sized to the usual guest frame, resizable.
+    /// `exit_on_close_request` stays true (the default): closing
+    /// it closes only that window, never the app.
+    fn display_window_settings() -> window::Settings {
+        window::Settings {
+            size: cosmic::iced::Size::new(1024.0, 768.0),
+            min_size: Some(cosmic::iced::Size::new(320.0, 240.0)),
+            ..Default::default()
+        }
+    }
+
+    /// The live guest display, rendered in its own window (see
+    /// [`Application::view_window`]): the framebuffer image with
+    /// click/drag touch and the keyboard-arm toggle — the same
+    /// frames the old embedded panel showed, now filling the
+    /// window. When there is no frame it shows the same
+    /// placeholder text as before (including the black/idle state
+    /// with nothing loaded), in all three modes.
+    fn display_view(&self) -> Element<'_, Message> {
+        widget::column(vec![
+            widget::row(vec![
+                widget::text::heading("Display").into(),
+                widget::text(match &self.frame {
+                    Some((w, h, _)) => format!("{w}×{h}"),
+                    None => String::new(),
+                })
+                .into(),
+                widget::button::text(if self.display_keyboard_armed {
+                    "Keyboard → guest: ON"
+                } else {
+                    "Keyboard → guest: OFF"
+                })
+                .on_press(Message::ToggleDisplayKeyboard)
+                .into(),
+            ])
+            .spacing(8)
+            .into(),
+            widget::container({
+                let display_content: Element<'_, Message> = match &self.frame {
+                    Some((_, _, handle)) => widget::mouse_area(
+                        widget::image(handle.clone())
+                            .width(Length::Fill)
+                            .content_fit(cosmic::iced::ContentFit::Contain),
+                    )
+                    .on_press(Message::DisplayPressed)
+                    .on_release(Message::DisplayReleased)
+                    .on_move(Message::DisplayMoved)
+                    .into(),
+                    None => widget::text(match self.loaded_mode {
+                        Some(EmuMode::User) => "No frame: user mode has no framebuffer.",
+                        Some(_) => "No frame yet — load a system-mode program.",
+                        None => "No frame yet — load a program first.",
+                    })
+                    .into(),
+                };
+                display_content
+            })
+            .height(Length::Fill)
+            .into(),
+        ])
+        .spacing(8)
+        .padding(12)
+        .into()
+    }
 }
 
 impl Application for App {
@@ -466,6 +552,12 @@ impl Application for App {
         core.window.show_headerbar = true;
         core.window.header_title = "RV64 Emulator".to_string();
         let (cmd_tx, evt_rx) = spawn_emulator();
+        // The display opens in its own window at startup, like
+        // QEMU's separate display window. The id is known as soon
+        // as `window::open` returns, so it is stored right away;
+        // the task reports back when the window actually opens, and
+        // the title is set then (see `DisplayWindowOpened`).
+        let (display_id, spawn_display) = window::open(Self::display_window_settings());
         (
             Self {
                 core,
@@ -489,8 +581,12 @@ impl Application for App {
                 display_pressed: false,
                 last_display_point: None,
                 display_keyboard_armed: false,
+                display_window: Some(display_id),
             },
-            cosmic::command::set_theme(cosmic::Theme::dark()),
+            Task::batch(vec![
+                cosmic::command::set_theme(cosmic::Theme::dark()),
+                spawn_display.map(|id| cosmic::Action::App(Message::DisplayWindowOpened(id))),
+            ]),
         )
     }
 
@@ -498,6 +594,10 @@ impl Application for App {
         cosmic::iced::Subscription::batch(vec![
             cosmic::iced::time::every(Duration::from_millis(50)).map(|_| Message::Poll),
             event::listen().map(|e| Message::IcedEvent(Box::new(e))),
+            // Reports when any window closes — the display window
+            // included, whether the user closed it from the WM or
+            // the app did (see `DisplayWindowClosed`).
+            window::close_events().map(Message::DisplayWindowClosed),
         ])
     }
 
@@ -813,6 +913,46 @@ impl Application for App {
                 };
                 Task::none()
             }
+            Message::ToggleDisplayWindow => {
+                if let Some(id) = self.display_window.take() {
+                    // Hide: close the window. The state is cleared
+                    // here so the button flips immediately; the
+                    // close_events subscription also reports the
+                    // close, but by then there is nothing to clear.
+                    // The emulator is untouched and keeps running.
+                    self.display_keyboard_armed = false;
+                    self.display_pressed = false;
+                    self.last_display_point = None;
+                    window::close(id)
+                } else {
+                    // Show: open a fresh display window. Same
+                    // settings as at startup; the title is set when
+                    // the open task reports back.
+                    let (id, spawn) = window::open(Self::display_window_settings());
+                    self.display_window = Some(id);
+                    spawn.map(|id| cosmic::Action::App(Message::DisplayWindowOpened(id)))
+                }
+            }
+            Message::DisplayWindowOpened(id) => {
+                self.display_window = Some(id);
+                self.set_window_title("RV64 Emulator — Display".to_string(), id)
+            }
+            Message::DisplayWindowClosed(id) => {
+                // The user closed the display window from the WM
+                // (or it closed another way): forget it so the
+                // main-window button flips back to "Show display"
+                // and a later toggle opens a fresh window. A close
+                // for any other window is ignored. The emulator
+                // keeps running — closing the display never stops
+                // the guest.
+                if self.display_window == Some(id) {
+                    self.display_window = None;
+                    self.display_keyboard_armed = false;
+                    self.display_pressed = false;
+                    self.last_display_point = None;
+                }
+                Task::none()
+            }
         }
     }
 
@@ -1011,47 +1151,26 @@ impl Application for App {
             "System mode: input goes to the guest UART."
         };
 
-        // --- Display (step 4) ---
-        let display_section = widget::column(vec![
-            widget::row(vec![
-                widget::text::heading("Display").into(),
-                widget::text(match &self.frame {
-                    Some((w, h, _)) => format!("{w}×{h}"),
-                    None => String::new(),
-                })
-                .into(),
-                widget::button::text(if self.display_keyboard_armed {
-                    "Keyboard → guest: ON"
-                } else {
-                    "Keyboard → guest: OFF"
-                })
-                .on_press(Message::ToggleDisplayKeyboard)
-                .into(),
-            ])
-            .spacing(8)
-            .into(),
-            widget::container({
-                let display_content: Element<'_, Message> = match &self.frame {
-                    Some((_, _, handle)) => widget::mouse_area(
-                        widget::image(handle.clone())
-                            .width(Length::Fill)
-                            .content_fit(cosmic::iced::ContentFit::Contain),
-                    )
-                    .on_press(Message::DisplayPressed)
-                    .on_release(Message::DisplayReleased)
-                    .on_move(Message::DisplayMoved)
-                    .into(),
-                    None => widget::text(match self.loaded_mode {
-                        Some(EmuMode::User) => "No frame: user mode has no framebuffer.",
-                        Some(_) => "No frame yet — load a system-mode program.",
-                        None => "No frame yet — load a program first.",
-                    })
-                    .into(),
-                };
-                display_content
+        // --- Display window row ---
+        // The live display itself lives in its own window (see
+        // `view_window`); this row only shows its resolution and
+        // the show/hide control. The emulator keeps running with
+        // the window closed, and the button reopens it.
+        let display_row = widget::row(vec![
+            widget::text::heading("Display").into(),
+            widget::text(match &self.frame {
+                Some((w, h, _)) => format!("{w}×{h}"),
+                None => String::new(),
             })
-            .height(Length::Fixed(300.0))
             .into(),
+            widget::button::text(if self.display_window.is_some() {
+                "Hide display"
+            } else {
+                "Show display"
+            })
+            .on_press(Message::ToggleDisplayWindow)
+            .into(),
+            widget::text("The guest display opens in its own window.").into(),
         ])
         .spacing(8);
 
@@ -1093,7 +1212,7 @@ impl Application for App {
             terminal_view.into(),
             terminal_input_row.into(),
             widget::text(terminal_hint).into(),
-            display_section.into(),
+            display_row.into(),
             widget::text::heading("Registers").into(),
             registers_section.into(),
             widget::text(self.note.clone()).into(),
@@ -1101,6 +1220,21 @@ impl Application for App {
         .spacing(12)
         .padding(16);
         widget::container(widget::scrollable(content)).into()
+    }
+
+    /// Constructs the view for the display window. libcosmic calls
+    /// this for every window that is not the main one; the only
+    /// such window this app ever opens is the display window, so
+    /// anything else gets a plain label instead of the default
+    /// panic. The display view itself is the live framebuffer
+    /// (same frames the old embedded panel showed), with the same
+    /// click/drag touch and keyboard-arm toggle.
+    fn view_window(&self, id: window::Id) -> Element<'_, Self::Message> {
+        if Some(id) == self.display_window {
+            self.display_view()
+        } else {
+            widget::text("Unknown window").into()
+        }
     }
 }
 
@@ -1135,6 +1269,7 @@ mod tests {
             display_pressed: false,
             last_display_point: None,
             display_keyboard_armed: false,
+            display_window: None,
         }
     }
 
@@ -1519,5 +1654,110 @@ mod tests {
             "note was: {}",
             app.note
         );
+    }
+
+    #[test]
+    fn display_window_toggle_opens_then_closes() {
+        let mut app = test_app();
+        assert_eq!(app.display_window, None, "starts closed in tests");
+        let _ = app.update(Message::ToggleDisplayWindow);
+        let id = app.display_window.expect("toggle must open the window");
+        // The window task is dropped here (no runtime headless);
+        // the state change is the testable part.
+        let _ = app.update(Message::ToggleDisplayWindow);
+        assert_eq!(app.display_window, None, "second toggle must close it");
+        // And a third toggle reopens a fresh window.
+        let _ = app.update(Message::ToggleDisplayWindow);
+        assert!(
+            app.display_window.is_some_and(|new| new != id),
+            "reopen must be a fresh window id"
+        );
+    }
+
+    #[test]
+    fn display_window_opened_reports_id() {
+        let mut app = test_app();
+        let id = window::Id::unique();
+        let _ = app.update(Message::DisplayWindowOpened(id));
+        assert_eq!(app.display_window, Some(id));
+    }
+
+    #[test]
+    fn display_window_closed_event_clears_only_matching_id() {
+        let mut app = test_app();
+        let id = window::Id::unique();
+        let other = window::Id::unique();
+        app.display_window = Some(id);
+        let _ = app.update(Message::DisplayWindowClosed(other));
+        assert_eq!(
+            app.display_window,
+            Some(id),
+            "a close for another window must be ignored"
+        );
+        let _ = app.update(Message::DisplayWindowClosed(id));
+        assert_eq!(app.display_window, None, "matching close must clear it");
+    }
+
+    #[test]
+    fn display_window_closed_disarms_keyboard_and_releases_press() {
+        let mut app = test_app();
+        let id = window::Id::unique();
+        app.display_window = Some(id);
+        app.display_keyboard_armed = true;
+        app.display_pressed = true;
+        let _ = app.update(Message::DisplayWindowClosed(id));
+        assert!(
+            !app.display_keyboard_armed,
+            "close must disarm the keyboard"
+        );
+        assert!(!app.display_pressed, "close must release the press");
+    }
+
+    #[test]
+    fn display_window_toggle_hide_disarms_keyboard() {
+        let mut app = test_app();
+        let _ = app.update(Message::ToggleDisplayWindow);
+        assert!(app.display_window.is_some());
+        app.display_keyboard_armed = true;
+        let _ = app.update(Message::ToggleDisplayWindow);
+        assert_eq!(app.display_window, None);
+        assert!(
+            !app.display_keyboard_armed,
+            "hiding the display must disarm the keyboard"
+        );
+    }
+
+    #[test]
+    fn stop_keeps_display_window_open() {
+        // Stop halts the guest and wipes the frame, but the display
+        // window itself stays open showing the no-frame state —
+        // closing it is the user's call, not Stop's.
+        let mut app = loaded_app();
+        let id = window::Id::unique();
+        app.display_window = Some(id);
+        let _ = app.update(Message::Stop);
+        assert_eq!(
+            app.display_window,
+            Some(id),
+            "Stop must not close the window"
+        );
+        assert!(app.frame.is_none(), "Stop must still clear the frame");
+    }
+
+    #[test]
+    fn display_view_renders_for_display_window_and_main_view() {
+        // Smoke test: building both views headless must not panic
+        // and must exercise the frame / no-frame branches.
+        let mut app = loaded_app();
+        let id = window::Id::unique();
+        app.display_window = Some(id);
+        let _ = app.view_window(id);
+        let _ = app.view();
+        // Unknown window id: plain label, no panic.
+        let _ = app.view_window(window::Id::unique());
+        // No frame: the placeholder branch.
+        app.frame = None;
+        let _ = app.view_window(id);
+        let _ = app.view();
     }
 }
