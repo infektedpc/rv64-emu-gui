@@ -354,7 +354,7 @@ impl Loaded {
         let Loaded::System(e) = self else {
             return None;
         };
-        let bus = e.cpu.bus.inner();
+        let bus = e.cpu.bus.inner().borrow();
         // Virtio-gpu scanout (slot 1) wins when active.
         if let Some(gpu) = bus.virtio[1].gpu.as_ref() {
             if gpu.has_scanout && !gpu.scanout_pixels.is_empty() {
@@ -658,7 +658,7 @@ impl ThreadState {
             },
             Command::InputEvent(ev) => match &mut self.loaded {
                 Some(Loaded::System(e)) => {
-                    if let Some(input) = e.cpu.bus.inner().virtio[2].input.as_mut() {
+                    if let Some(input) = e.cpu.bus.inner().borrow_mut().virtio[2].input.as_mut() {
                         input.push(ev);
                     }
                 }
@@ -1066,7 +1066,8 @@ mod tests {
         let Loaded::System(emu) = state.loaded.as_mut().expect("guest must be loaded") else {
             panic!("expected a system-mode guest");
         };
-        let blk = emu.cpu.bus.inner().virtio[0]
+        let bus = emu.cpu.bus.inner().borrow();
+        let blk = bus.virtio[0]
             .blk
             .as_ref()
             .expect("slot 0 must be a virtio-blk device");
