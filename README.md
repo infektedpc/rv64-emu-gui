@@ -10,17 +10,21 @@ Steps 1–5 are done (see `ROUNDLOG.md`): app shell, emulator thread
 with Run / Pause / Step / Reset + speed + instruction budget + status
 line, UART terminal with input, guest display (framebuffer /
 virtio-gpu scanout) with touch + keyboard, registers panel, demo
-hello, and file loading via path fields. The GUI has not been run
-anywhere yet — Joel's on-box run is the real visual verification.
+hello, and file loading via path fields, plus a **Browse...** button
+next to the kernel field that opens the system file dialog
+(libcosmic xdg-portal chooser — the native KDE dialog on
+Plasma/Wayland). On-box 2026-12-07 Joel confirmed the GUI builds
+and runs; the dialog click itself is his check.
 
 ## Use
 
 - **Load demo hello** loads the embedded bare-metal `hello.elf`
   (system mode) and prints its three lines in the terminal.
 - **User ELF / Bare-metal ELF / Linux kernel** switch the loader;
-  type a path and press **Load** (kernel: also initrd + bootargs).
-  No file chooser: `xdg-portal` / `rfd` are not in this libcosmic
-  pin, so loading uses path fields.
+  type a path and press **Load** (kernel: also initrd + bootargs),
+  or press **Browse...** next to the kernel field to pick the file
+  in the system dialog — picking fills the field and loads it, same
+  as typing the path and pressing Load; cancelling changes nothing.
 - **Run / Pause / Step / Reset** drive the guest; **Speed** is the
   approximate instructions-per-second target (0 = unpaced);
   **Budget** auto-pauses after that many retired instructions.

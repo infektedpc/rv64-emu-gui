@@ -17,6 +17,56 @@ push manifest; it is regenerable from
 `riscv-emulator-android/sample/hello/hello.elf`. `target/` is never
 pushed.
 
+## Browse button — kernel file dialog (2026-12-07)
+
+Joel asked for an open-file dialog to pick a kernel instead of
+typing its path.
+
+- Mechanism: libcosmic's **own** file chooser, not a new crate.
+  The pinned libcosmic (`ecc5fe4`) already ships
+  `cosmic::dialog::file_chooser::open::Dialog`; enabling the
+  `xdg-portal` feature in `Cargo.toml` turns on its ashpd portal
+  backend — the native KDE file dialog on Plasma/Wayland, which is
+  what Joel runs. No `rfd` dependency was added, no second toolkit,
+  still libcosmic only. The `ashpd`/`zbus` deps were already in
+  `Cargo.lock`, so the build resolved fully offline.
+- `src/app.rs`: a **Browse...** button next to the kernel path
+  field (kernel mode only). Clicking it runs
+  `cosmic::task::future` with the async portal dialog
+  (`Dialog::new().title("Choose a Linux kernel")`, filters
+  "Kernel files" (`*vmlinux*`, `*.elf`, `*.bin`, `Image*`, the
+  default) and "All files" (`*`), so a deliberate non-ELF pick is
+  never blocked) — the UI and the emulator thread keep running
+  while the dialog is open. Picking a file sends
+  `Message::KernelFilePicked(Some(path))`, which calls the new
+  `apply_kernel_path`: fills the kernel field and loads exactly as
+  if the path had been typed and Load pressed (same read, same
+  error note, same `Command::LoadKernel`). Cancelling sends
+  `KernelFilePicked(None)` and changes nothing; a dialog failure
+  reports `Error: file dialog failed: …` in the note. The typed
+  path field is untouched.
+- Tests (headless, real `App` via `Core::default()` +
+  `spawn_emulator()`): picked file fills the field and loads
+  (readable temp file, no error note); picked missing file fills
+  the field and reports `Error: cannot read …`; cancel changes
+  neither field nor note.
+- `README.md`: Browse button noted in the intro and the Use
+  section (also corrected the stale "GUI has not been run anywhere
+  yet" — Joel confirmed on-box 2026-12-07 that the GUI builds and
+  runs).
+
+**Verification:** `cargo build --offline` — OK (Finished dev
+profile in 8m 22s; the `xdg-portal` feature pulls in ashpd/zbus).
+`cargo test --offline` — **13 passed, 0 failed** (10 existing + 3
+new). `cargo clippy --all-targets --offline` — 0 warnings.
+`cargo fmt --check` — clean. The dialog itself cannot be clicked
+in the sandbox (no display/compositor) — the on-box click is
+Joel's check: Browse, pick a kernel, confirm it loads.
+
+Push (staged, not pushed): `Cargo.toml`, `Cargo.lock`,
+`src/app.rs`, `README.md`, `ROUNDLOG.md` to
+`infektedpc/rv64-emu-gui` (main).
+
 ## Step 1 — Skeleton (2026-12-04)
 
 - Package `rv64-emu-gui` 0.1.0, edition 2021, own `[workspace]`.

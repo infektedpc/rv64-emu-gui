@@ -12,8 +12,11 @@
 //! * registers panel + demo hello + file loading via path fields
 //!   (step 5).
 //!
-//! No file chooser: `xdg-portal` / `rfd` features are not in this
-//! libcosmic pin, so loading uses path text fields + a Load button.
+//! File loading is via path text fields + a Load button; the kernel
+//! field also has a Browse button that opens the system file dialog
+//! (libcosmic's xdg-portal file chooser, so the native KDE dialog on
+//! Plasma/Wayland). The dialog runs as an async task, so the UI and
+//! the emulator thread keep running while it is open.
 //!
 //! The GUI cannot run in the sandbox (no display / Wayland
 //! compositor); verification there is build / test / clippy / fmt
@@ -56,6 +59,13 @@ pub enum Message {
     LoadKindSelected(LoadKind),
     ElfPathChanged(String),
     KernelPathChanged(String),
+    /// Open the system file dialog to pick a kernel file.
+    BrowseKernel,
+    /// A kernel file was picked in the Browse dialog (None = the
+    /// user cancelled; nothing changes then).
+    KernelFilePicked(Option<String>),
+    /// The Browse dialog itself failed (not a cancellation).
+    KernelDialogFailed(String),
     InitrdPathChanged(String),
     BootargsChanged(String),
     SpeedChanged(String),
@@ -277,6 +287,16 @@ impl App {
         }
     }
 
+    /// Apply a kernel path chosen in the Browse dialog: fill the
+    /// kernel field and load exactly as if the path had been typed
+    /// and Load pressed — same validation, same error note, same
+    /// `Command::LoadKernel` to the emulator thread.
+    fn apply_kernel_path(&mut self, path: String) {
+        self.load_kind = LoadKind::Kernel;
+        self.kernel_path = path;
+        self.load_from_paths();
+    }
+
     /// Map a host key to a Linux input key code (evdev) for
     /// virtio-input. Returns None for keys with no mapping.
     fn key_code(key: &keyboard::Key) -> Option<u16> {
@@ -435,6 +455,49 @@ impl Application for App {
             }
             Message::KernelPathChanged(v) => {
                 self.kernel_path = v;
+                Task::none()
+            }
+            Message::BrowseKernel => {
+                // Async task: the dialog runs on the portal while the
+                // UI and the emulator thread keep going. The filter
+                // only suggests kernel-looking files; the user can
+                // still pick anything via "All files".
+                cosmic::task::future(async move {
+                    use cosmic::dialog::file_chooser::{self, FileFilter};
+                    let kernel_filter = FileFilter::new("Kernel files")
+                        .glob("*vmlinux*")
+                        .glob("*.elf")
+                        .glob("*.bin")
+                        .glob("Image*");
+                    let dialog = file_chooser::open::Dialog::new()
+                        .title("Choose a Linux kernel")
+                        .filter(kernel_filter.clone())
+                        .filter(FileFilter::new("All files").glob("*"))
+                        .current_filter(kernel_filter);
+                    match dialog.open_file().await {
+                        Ok(response) => match response.url().to_file_path() {
+                            Ok(path) => {
+                                Message::KernelFilePicked(Some(path.to_string_lossy().into_owned()))
+                            }
+                            Err(()) => Message::KernelDialogFailed(format!(
+                                "{} is not a local file",
+                                response.url()
+                            )),
+                        },
+                        Err(file_chooser::Error::Cancelled) => Message::KernelFilePicked(None),
+                        Err(why) => Message::KernelDialogFailed(format!("{why}")),
+                    }
+                })
+            }
+            Message::KernelFilePicked(picked) => {
+                // Cancelled: change nothing.
+                if let Some(path) = picked {
+                    self.apply_kernel_path(path);
+                }
+                Task::none()
+            }
+            Message::KernelDialogFailed(why) => {
+                self.note = format!("Error: file dialog failed: {why}");
                 Task::none()
             }
             Message::InitrdPathChanged(v) => {
@@ -613,6 +676,9 @@ impl Application for App {
                         widget::text_input("/path/to/vmlinux", self.kernel_path.as_str())
                             .on_input(Message::KernelPathChanged)
                             .width(Length::Fill)
+                            .into(),
+                        widget::button::text("Browse...")
+                            .on_press(Message::BrowseKernel)
                             .into(),
                     ])
                     .spacing(8)
@@ -802,6 +868,83 @@ impl Application for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A real `App` for headless tests: `Core::default()` is enough
+    /// here because the tests only drive `update()` state transitions,
+    /// never rendering. The emulator thread is real (spawned), but the
+    /// tests never drain its event channel.
+    fn test_app() -> App {
+        let (cmd_tx, evt_rx) = spawn_emulator();
+        App {
+            core: Core::default(),
+            cmd_tx,
+            evt_rx,
+            status: StatusSnapshot::unloaded(),
+            loaded_mode: None,
+            note: String::new(),
+            terminal: String::new(),
+            terminal_input: String::new(),
+            frame: None,
+            load_kind: LoadKind::System,
+            elf_path: String::new(),
+            kernel_path: String::new(),
+            initrd_path: String::new(),
+            bootargs: "console=ttyS0".to_string(),
+            speed_text: "1000000".to_string(),
+            budget_text: String::new(),
+            display_pressed: false,
+            last_display_point: None,
+            display_keyboard_armed: false,
+        }
+    }
+
+    #[test]
+    fn kernel_file_picked_fills_field_and_loads() {
+        let mut app = test_app();
+        // A real file (junk bytes): the read succeeds, so the kernel
+        // load is sent to the emulator thread exactly as Load would.
+        let path =
+            std::env::temp_dir().join(format!("rv64-emu-gui-pick-{}.bin", std::process::id()));
+        std::fs::write(&path, b"\x7fELF junk, not a real kernel").unwrap();
+        let picked = path.to_string_lossy().into_owned();
+        let _ = app.update(Message::KernelFilePicked(Some(picked.clone())));
+        assert_eq!(app.load_kind, LoadKind::Kernel);
+        assert_eq!(app.kernel_path, picked);
+        assert!(
+            !app.note.starts_with("Error"),
+            "readable picked file must load like typed input, note was: {}",
+            app.note
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn kernel_file_picked_missing_file_reports_error() {
+        let mut app = test_app();
+        let missing = std::env::temp_dir()
+            .join(format!("rv64-emu-gui-nope-{}.bin", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        let _ = app.update(Message::KernelFilePicked(Some(missing.clone())));
+        // Field is still filled (same as typing a bad path), but the
+        // load fails through the same validation as typed input.
+        assert_eq!(app.kernel_path, missing);
+        assert!(
+            app.note.starts_with("Error: cannot read"),
+            "note was: {}",
+            app.note
+        );
+    }
+
+    #[test]
+    fn kernel_dialog_cancelled_changes_nothing() {
+        let mut app = test_app();
+        app.kernel_path = "/typed/kernel".to_string();
+        app.note = "kept".to_string();
+        let _ = app.update(Message::KernelFilePicked(None));
+        assert_eq!(app.kernel_path, "/typed/kernel");
+        assert_eq!(app.note, "kept");
+    }
 
     #[test]
     fn demo_hello_decodes_to_the_original_elf() {
