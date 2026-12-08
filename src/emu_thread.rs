@@ -25,6 +25,10 @@
 //!   in system mode (UART push).
 //! * Speed is an approximate instructions-per-second target: the
 //!   thread runs one chunk per ~50 ms tick and sleeps the remainder.
+//! * Parallel mode ([`Command::SetParallel`]) runs one OS thread per
+//!   hart instead of stepping round-robin on this thread; it is off
+//!   by default until the threaded path proves itself faster AND
+//!   correct. The mode applies at load time to system-mode guests.
 //! * The frame is a snapshot of the guest framebuffer (preferred:
 //!   virtio-gpu scanout when a scanout is active, else the
 //!   memory-mapped framebuffer), converted XRGB8888 -> RGBA.
@@ -163,6 +167,12 @@ pub enum Command {
     Stop,
     /// Target instructions per second (0 = unpaced). Default 1M.
     SetSpeed(u64),
+    /// Run one OS thread per hart instead of stepping round-robin
+    /// on this thread. Off by default; applies at load time to
+    /// system-mode guests (bare-metal ELF and Linux kernel). No UI
+    /// button wires it yet — it exists for tests and a future toggle.
+    #[allow(dead_code)]
+    SetParallel(bool),
     /// Auto-pause after this many retired instructions (None = no
     /// budget). Default None.
     SetBudget(Option<u64>),
@@ -354,20 +364,18 @@ impl Loaded {
         let Loaded::System(e) = self else {
             return None;
         };
-        let bus = e.cpu.bus.inner().borrow();
+        let bus = e.cpu.bus.inner();
         // Virtio-gpu scanout (slot 1) wins when active.
-        if let Some(gpu) = bus.virtio[1].gpu.as_ref() {
-            if gpu.has_scanout && !gpu.scanout_pixels.is_empty() {
-                return Some(xrgb_to_rgba(
-                    gpu.scanout_width,
-                    gpu.scanout_height,
-                    &gpu.scanout_pixels,
-                ));
-            }
+        if let Some((w, h, pixels)) = bus.gpu_scanout_snapshot() {
+            return Some(xrgb_to_rgba(w, h, &pixels));
         }
-        let fb = &bus.fb;
-        if fb.enabled && !fb.pixels.is_empty() {
-            return Some(xrgb_to_rgba(fb.width, fb.height, &fb.pixels));
+        let (w, h, pixels) = bus.framebuffer_snapshot();
+        // The pixel buffer is preallocated even when the display
+        // was never enabled: only show it when the guest turned
+        // the framebuffer on.
+        let enabled = bus.with_devices(|d| d.fb.enabled);
+        if enabled && !pixels.is_empty() {
+            return Some(xrgb_to_rgba(w, h, &pixels));
         }
         None
     }
@@ -413,6 +421,7 @@ struct ThreadState {
     last_load: Option<LoadSpec>,
     running: bool,
     speed: u64,
+    parallel: bool,
     budget: Option<u64>,
     exit_code: Option<i64>,
     out_cursor: usize,
@@ -427,6 +436,7 @@ impl ThreadState {
             last_load: None,
             running: false,
             speed: 1_000_000,
+            parallel: false,
             budget: None,
             exit_code: None,
             out_cursor: 0,
@@ -482,6 +492,7 @@ impl ThreadState {
             }
             LoadSpec::System { bytes, disk } => {
                 let mut emu = SystemEmulator::with_default_ram();
+                emu.set_parallel(self.parallel);
                 if let Some(image) = disk {
                     emu.load_disk(image.clone());
                 }
@@ -500,6 +511,7 @@ impl ThreadState {
                 disk,
             } => {
                 let mut emu = SystemEmulator::with_default_ram();
+                emu.set_parallel(self.parallel);
                 if let Some(image) = disk {
                     emu.load_disk(image.clone());
                 }
@@ -636,6 +648,16 @@ impl ThreadState {
             Command::SetSpeed(v) => {
                 self.speed = v;
             }
+            Command::SetParallel(v) => {
+                self.parallel = v;
+                // Takes effect on the next chunk: chunks run one at
+                // a time on this thread, so flipping the flag
+                // between chunks is safe; `load_program` also
+                // applies it to a freshly loaded guest.
+                if let Some(Loaded::System(e)) = &mut self.loaded {
+                    e.set_parallel(v);
+                }
+            }
             Command::SetBudget(v) => {
                 self.budget = v;
             }
@@ -658,9 +680,7 @@ impl ThreadState {
             },
             Command::InputEvent(ev) => match &mut self.loaded {
                 Some(Loaded::System(e)) => {
-                    if let Some(input) = e.cpu.bus.inner().borrow_mut().virtio[2].input.as_mut() {
-                        input.push(ev);
-                    }
+                    e.cpu.bus.inner().push_input_event(ev);
                 }
                 Some(Loaded::User(_)) => {
                     let _ = tx.send(Event::Note(
@@ -1066,12 +1086,13 @@ mod tests {
         let Loaded::System(emu) = state.loaded.as_mut().expect("guest must be loaded") else {
             panic!("expected a system-mode guest");
         };
-        let bus = emu.cpu.bus.inner().borrow();
-        let blk = bus.virtio[0]
-            .blk
-            .as_ref()
-            .expect("slot 0 must be a virtio-blk device");
-        (blk.capacity_sectors, blk.disk.len())
+        emu.cpu.bus.inner().with_devices(|d| {
+            let blk = d.virtio[0]
+                .blk
+                .as_ref()
+                .expect("slot 0 must be a virtio-blk device");
+            (blk.capacity_sectors, blk.disk.len())
+        })
     }
 
     #[test]
