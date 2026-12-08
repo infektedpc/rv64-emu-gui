@@ -374,16 +374,38 @@ impl App {
         }
     }
 
-    /// Apply a disk path chosen in the Browse dialog: fill the
-    /// disk field only. Unlike the program pickers this does NOT
-    /// load — the disk attaches when the program is next loaded,
-    /// because the guest probes virtio-blk at boot and cannot be
-    /// hot-swapped into a running guest, and reloading the current
-    /// guest unprompted would destroy its state. The note says so.
+    /// Apply a disk path chosen in the Browse dialog: fill the disk
+    /// field. When a system-mode program (bare-metal ELF or Linux
+    /// kernel) is already loaded, reload it with the disk attached:
+    /// the disk only takes effect at load time, and picking the
+    /// kernel first and the disk second used to leave the loaded
+    /// guest with no disk at all — Linux then failed every read
+    /// with EIO and panicked at mount_root, RustOS reported
+    /// Disk(OutOfRange) — silently, because the note only said the
+    /// disk "attaches when the program is loaded". The kernel/ELF
+    /// pickers already load immediately; the disk picker now does
+    /// the same when there is a program to reload (a running guest
+    /// restarts, like Reset). With nothing loaded — or a user-mode
+    /// program, which has no bus — it still just fills the field.
     fn apply_disk_path(&mut self, path: String) {
         self.disk_path = path.clone();
-        self.note =
-            format!("Disk set: {path} — attaches when the program is loaded (boot-time only).");
+        match self.loaded_mode {
+            Some(EmuMode::System) | Some(EmuMode::Kernel) => {
+                // Reload the same kind of program that is loaded,
+                // even if the kind radio was switched since.
+                self.load_kind = match self.loaded_mode {
+                    Some(EmuMode::System) => LoadKind::System,
+                    _ => LoadKind::Kernel,
+                };
+                self.note = format!("Disk set: {path} — reloading program with the disk attached.");
+                self.load_from_paths();
+            }
+            _ => {
+                self.note = format!(
+                    "Disk set: {path} — attaches when the program is loaded (boot-time only)."
+                );
+            }
+        }
     }
 
     /// Apply a kernel path chosen in the Browse dialog: fill the
@@ -1452,6 +1474,87 @@ mod tests {
         let _ = app.update(Message::KernelFilePicked(None));
         assert_eq!(app.kernel_path, "/typed/kernel");
         assert_eq!(app.note, "kept");
+    }
+
+    /// Wait up to `timeout` for the emulator thread to report a
+    /// (re)load on `app`'s event channel, ignoring other events
+    /// (e.g. the status snapshot sent after a load).
+    fn wait_for_loaded(app: &App, timeout: std::time::Duration) -> Option<(EmuMode, u64)> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match app.evt_rx.try_recv() {
+                Ok(Event::Loaded { mode, entry }) => return Some((mode, entry)),
+                Ok(_) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    if std::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+            }
+        }
+    }
+
+    #[test]
+    fn disk_file_picked_reloads_loaded_system_program() {
+        // Round 9: picking the kernel first and the disk second
+        // used to leave the loaded guest with no disk at all —
+        // Linux failed every read with EIO and panicked at
+        // mount_root, RustOS reported Disk(OutOfRange) — because
+        // the disk picker only filled the field. With a
+        // system-mode program loaded it must now reload with the
+        // disk attached (the thread reports a fresh Loaded event).
+        let mut app = test_app();
+        let elf_path =
+            std::env::temp_dir().join(format!("rv64-emu-gui-r9-elf-{}.elf", std::process::id()));
+        std::fs::write(&elf_path, demo_hello().expect("demo hello must decode")).unwrap();
+        let disk_path =
+            std::env::temp_dir().join(format!("rv64-emu-gui-r9-disk-{}.img", std::process::id()));
+        std::fs::write(&disk_path, vec![0u8; 1024]).unwrap();
+        app.load_kind = LoadKind::System;
+        app.elf_path = elf_path.to_string_lossy().into_owned();
+        app.loaded_mode = Some(EmuMode::System);
+        let picked = disk_path.to_string_lossy().into_owned();
+        let _ = app.update(Message::DiskFilePicked(Some(picked.clone())));
+        assert_eq!(app.disk_path, picked);
+        assert!(
+            app.note
+                .contains("reloading program with the disk attached"),
+            "note must say the program is reloading, note was: {}",
+            app.note
+        );
+        let loaded = wait_for_loaded(&app, std::time::Duration::from_secs(5));
+        assert!(
+            matches!(loaded, Some((EmuMode::System, _))),
+            "thread must report a fresh System load after the disk pick, got: {loaded:?}"
+        );
+        std::fs::remove_file(&elf_path).unwrap();
+        std::fs::remove_file(&disk_path).unwrap();
+    }
+
+    #[test]
+    fn disk_file_picked_with_user_program_loaded_fills_only() {
+        // User mode has no bus, so there is nothing to reload: the
+        // picker still just fills the field, and no load happens.
+        let mut app = test_app();
+        app.loaded_mode = Some(EmuMode::User);
+        let path =
+            std::env::temp_dir().join(format!("rv64-emu-gui-r9-user-{}.img", std::process::id()));
+        std::fs::write(&path, vec![0u8; 1024]).unwrap();
+        let picked = path.to_string_lossy().into_owned();
+        let _ = app.update(Message::DiskFilePicked(Some(picked.clone())));
+        assert_eq!(app.disk_path, picked);
+        assert!(
+            app.note.contains("attaches when the program is loaded"),
+            "note was: {}",
+            app.note
+        );
+        assert!(
+            wait_for_loaded(&app, std::time::Duration::from_millis(300)).is_none(),
+            "no reload must happen for a user-mode program"
+        );
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
