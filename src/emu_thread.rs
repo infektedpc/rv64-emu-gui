@@ -3,7 +3,7 @@
 //! The emulator runs on a background thread; the UI thread never
 //! blocks on emulation. The UI sends [`Command`]s over an
 //! [`mpsc::Sender`] and receives [`Event`]s over an
-//! [`mpsc::Receiver`], which the UI polls on a timer subscription.
+//! [`mpsc::Receiver`], bridged into an event-driven UI subscription (no poll timer).
 //!
 //! Two emulator kinds live behind one state machine:
 //!
@@ -404,6 +404,26 @@ fn xrgb_to_rgba(width: u32, height: u32, xrgb: &[u8]) -> Frame {
     }
 }
 
+/// Cheap FNV-1a over dimensions + pixels in 8-byte chunks:
+/// tells same frame from changed frame without a compare copy.
+fn frame_hash(frame: &Frame) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(frame.width as u64);
+    mix(frame.height as u64);
+    let (chunks, rest) = frame.rgba.as_chunks::<8>();
+    for c in chunks {
+        mix(u64::from_le_bytes(*c));
+    }
+    for b in rest {
+        mix(*b as u64);
+    }
+    h
+}
+
 /// Spawn the emulator thread. Returns the command sender and the
 /// event receiver. The thread exits when all command senders drop.
 pub fn spawn_emulator() -> (Sender<Command>, Receiver<Event>) {
@@ -427,6 +447,7 @@ struct ThreadState {
     out_cursor: usize,
     err_cursor: usize,
     last_frame: Instant,
+    last_frame_hash: u64,
 }
 
 impl ThreadState {
@@ -442,6 +463,7 @@ impl ThreadState {
             out_cursor: 0,
             err_cursor: 0,
             last_frame: Instant::now() - Duration::from_secs(1),
+            last_frame_hash: 0,
         }
     }
 
@@ -462,14 +484,20 @@ impl ThreadState {
         }
     }
 
-    /// Emit a frame if one is available and either forced or the
-    /// throttle (200 ms) has elapsed.
+    /// Emit a frame if available, changed since last sent, and
+    /// forced or throttle (16 ms, ~60 fps cap) elapsed. Unchanged
+    /// frames dropped here: UI never re-uploads identical texture.
     fn maybe_frame(&mut self, tx: &Sender<Event>, force: bool) {
-        if !force && self.last_frame.elapsed() < Duration::from_millis(200) {
+        if !force && self.last_frame.elapsed() < Duration::from_millis(16) {
             return;
         }
         if let Some(e) = &mut self.loaded {
             if let Some(frame) = e.frame() {
+                let hash = frame_hash(&frame);
+                if !force && hash == self.last_frame_hash {
+                    return;
+                }
+                self.last_frame_hash = hash;
                 self.last_frame = Instant::now();
                 let _ = tx.send(Event::Frame(frame));
             }
@@ -532,6 +560,7 @@ impl ThreadState {
             self.exit_code = None;
             self.out_cursor = 0;
             self.err_cursor = 0;
+            self.last_frame_hash = 0;
             let _ = tx.send(Event::Loaded { mode, entry });
             self.send_status(tx);
             self.maybe_frame(tx, true);

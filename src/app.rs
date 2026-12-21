@@ -1,8 +1,9 @@
 //! libcosmic app shell for the RV64 emulator GUI.
 //!
 //! Steps 2-5: the emulator runs on a background thread
-//! ([`crate::emu_thread`]); this UI polls its event channel on a
-//! 50 ms timer subscription and renders:
+//! ([`crate::emu_thread`]); its events wake this UI through an
+//! event-driven subscription stream (no timer poll — idle means
+//! zero redraws) and render:
 //!
 //! * Run / Pause / Step / Reset / Stop + speed + instruction
 //!   budget + status line (step 2). Stop halts the guest and
@@ -35,8 +36,8 @@
 //! compositor); verification there is build / test / clippy / fmt
 //! plus the headless thread tests in `emu_thread.rs`.
 
-use std::sync::mpsc::{Receiver, Sender};
-use std::time::Duration;
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 
 use cosmic::app::{ApplicationExt, Core, Task};
 use cosmic::iced::widget::image::Handle as ImageHandle;
@@ -58,8 +59,9 @@ pub(crate) enum LoadKind {
 /// Messages the UI handles.
 #[derive(Debug, Clone)]
 pub enum Message {
-    /// Timer tick: drain the emulator event channel.
-    Poll,
+    /// One emulator-thread event, delivered by the subscription
+    /// stream the moment it arrives (frame, output, status...).
+    EmuEvent(Event),
     /// A raw iced event (keyboard for virtio-input). Boxed: the
     /// event type is far larger than the other variants.
     IcedEvent(Box<cosmic::iced::Event>),
@@ -199,8 +201,18 @@ pub(crate) fn demo_hello() -> Result<Vec<u8>, String> {
 
 pub struct App {
     core: Core,
-    cmd_tx: Sender<Command>,
-    evt_rx: Receiver<Event>,
+    cmd_tx: std::sync::mpsc::Sender<Command>,
+    /// Emulator events as an async stream receiver, taken once by
+    /// the subscription. A bridge thread forwards the emulator
+    /// thread's blocking mpsc channel into this; arrival wakes
+    /// the UI, so there is no poll timer and idle cost is zero.
+    evt_stream: Arc<Mutex<Option<cosmic::iced::futures::channel::mpsc::UnboundedReceiver<Event>>>>,
+    /// Pane revision counters (dirty flags): bumped only when the
+    /// pane's data actually changes; `widget::lazy` keyed on the
+    /// revision reuses the cached element tree otherwise.
+    status_rev: u64,
+    terminal_rev: u64,
+    frame_rev: u64,
     status: StatusSnapshot,
     loaded_mode: Option<EmuMode>,
     note: String,
@@ -224,6 +236,44 @@ pub struct App {
     display_window: Option<window::Id>,
 }
 
+/// Subscription identity carrying the event stream: hash/eq are
+/// constant so iced keeps one stream alive across view rebuilds.
+#[derive(Clone)]
+struct EmuEvents(
+    Arc<Mutex<Option<cosmic::iced::futures::channel::mpsc::UnboundedReceiver<Event>>>>,
+);
+impl std::hash::Hash for EmuEvents {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        0u8.hash(state);
+    }
+}
+impl PartialEq for EmuEvents {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for EmuEvents {}
+
+/// Bridge the emulator thread's blocking event channel into an
+/// async stream: a dedicated thread blocks on `recv()` (zero CPU
+/// idle) and forwards each event the instant it arrives.
+fn event_stream(
+    evt_rx: Receiver<Event>,
+) -> Arc<Mutex<Option<cosmic::iced::futures::channel::mpsc::UnboundedReceiver<Event>>>> {
+    let (tx, rx) = cosmic::iced::futures::channel::mpsc::unbounded::<Event>();
+    std::thread::Builder::new()
+        .name("rv64-emu-events".to_string())
+        .spawn(move || {
+            while let Ok(event) = evt_rx.recv() {
+                if tx.unbounded_send(event).is_err() {
+                    break;
+                }
+            }
+        })
+        .expect("spawn event bridge thread");
+    Arc::new(Mutex::new(Some(rx)))
+}
+
 impl App {
     fn send(&self, cmd: Command) {
         if let Err(e) = self.cmd_tx.send(cmd) {
@@ -236,6 +286,9 @@ impl App {
     fn apply_event(&mut self, event: Event) -> bool {
         match event {
             Event::Loaded { mode, entry } => {
+                self.status_rev += 1;
+                self.terminal_rev += 1;
+                self.frame_rev += 1;
                 self.loaded_mode = Some(mode);
                 self.terminal.clear();
                 self.frame = None;
@@ -243,10 +296,12 @@ impl App {
                 false
             }
             Event::Status(s) => {
+                self.status_rev += 1;
                 self.status = *s;
                 false
             }
             Event::Output(bytes) => {
+                self.terminal_rev += 1;
                 let text = String::from_utf8_lossy(&bytes);
                 self.terminal.push_str(&text);
                 if self.terminal.len() > TERMINAL_CAP_CHARS {
@@ -261,6 +316,11 @@ impl App {
                     height,
                     rgba,
                 } = f;
+                // Pinned iced has no reusable-texture path:
+                // from_rgba mints a unique id, forcing re-upload.
+                // The emulator thread only sends changed frames,
+                // so this runs at most once per real frame change.
+                self.frame_rev += 1;
                 let handle = ImageHandle::from_rgba(width, height, rgba);
                 self.frame = Some((width, height, handle));
                 false
@@ -281,6 +341,9 @@ impl App {
                 false
             }
             Event::Stopped => {
+                self.status_rev += 1;
+                self.terminal_rev += 1;
+                self.frame_rev += 1;
                 // The thread's reply to Command::Stop. It arrives
                 // after any output already queued, so clearing here
                 // wipes stale output that was in flight when Stop
@@ -298,15 +361,12 @@ impl App {
         }
     }
 
-    /// Drain the emulator event channel; true when the terminal grew.
-    fn drain_events(&mut self) -> bool {
-        let mut terminal_grew = false;
-        while let Ok(event) = self.evt_rx.try_recv() {
-            if self.apply_event(event) {
-                terminal_grew = true;
-            }
-        }
-        terminal_grew
+    #[cfg(test)]
+    /// Non-blocking event take (tests; the live UI is woken by
+    /// the subscription stream instead).
+    fn try_recv_event(&self) -> Option<Event> {
+        let mut guard = self.evt_stream.lock().ok()?;
+        guard.as_mut()?.try_recv().ok()
     }
 
     fn load_from_paths(&mut self) {
@@ -614,7 +674,10 @@ impl Application for App {
             Self {
                 core,
                 cmd_tx,
-                evt_rx,
+                evt_stream: event_stream(evt_rx),
+                status_rev: 0,
+                terminal_rev: 0,
+                frame_rev: 0,
                 status: StatusSnapshot::unloaded(),
                 loaded_mode: None,
                 note: "No program loaded. Load the demo hello or browse for a file below."
@@ -643,8 +706,26 @@ impl Application for App {
     }
 
     fn subscription(&self) -> cosmic::iced::Subscription<Self::Message> {
+        // Event-driven: emulator events (frames included) wake
+        // the UI on arrival. No timer — idle redraws are zero,
+        // frame rate is bounded only by the emulator thread's
+        // changed-frame throttle, not a 50 ms poll.
+        let evt_stream = self.evt_stream.clone();
         cosmic::iced::Subscription::batch(vec![
-            cosmic::iced::time::every(Duration::from_millis(50)).map(|_| Message::Poll),
+            cosmic::iced::Subscription::run_with(EmuEvents(evt_stream), |events| {
+                let evt_stream = events.0.clone();
+                cosmic::iced::stream::channel(100, async move |mut output| {
+                    use cosmic::iced::futures::{SinkExt, StreamExt};
+                    let rx = evt_stream.lock().ok().and_then(|mut g| g.take());
+                    if let Some(mut rx) = rx {
+                        while let Some(event) = rx.next().await {
+                            if output.send(Message::EmuEvent(event)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                })
+            }),
             event::listen().map(|e| Message::IcedEvent(Box::new(e))),
             // Reports when any window closes — the display window
             // included, whether the user closed it from the WM or
@@ -655,8 +736,8 @@ impl Application for App {
 
     fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
         match message {
-            Message::Poll => {
-                if self.drain_events() {
+            Message::EmuEvent(event) => {
+                if self.apply_event(event) {
                     return snap_to(
                         WidgetId::new(TERMINAL_SCROLL_ID),
                         RelativeOffset::END.into(),
@@ -1161,10 +1242,15 @@ impl Application for App {
         } else {
             self.terminal.clone()
         };
-        let terminal_view =
-            widget::scrollable(widget::text(terminal_text).font(cosmic::iced::Font::MONOSPACE))
-                .id(WidgetId::new(TERMINAL_SCROLL_ID))
-                .height(Length::Fixed(180.0));
+        // Dirty-pane cache: rebuild only when terminal_rev moves.
+        let terminal_view = widget::lazy(
+            (self.terminal_rev, terminal_text),
+            |(_, text): &(u64, String)| {
+                widget::scrollable(widget::text(text.clone()).font(cosmic::iced::Font::MONOSPACE))
+                    .id(WidgetId::new(TERMINAL_SCROLL_ID))
+                    .height(Length::Fixed(180.0))
+            },
+        );
         let terminal_input_row = widget::row(vec![
             widget::text_input("type here, Enter to send", self.terminal_input.as_str())
                 .on_input(Message::TerminalInputChanged)
@@ -1226,34 +1312,49 @@ impl Application for App {
         ])
         .spacing(8);
 
-        // --- Registers (step 5) ---
-        let mut reg_rows: Vec<Element<'_, Message>> = vec![widget::text(format!(
-            "pc={:#x} mode={} cycles={} instret={} halted={} exit={}",
-            self.status.pc,
-            self.status.privilege,
-            self.status.cycles,
-            self.status.instret,
-            self.status.halted,
-            match self.status.exit_code {
-                Some(c) => c.to_string(),
-                None => "—".to_string(),
+        // --- Registers (step 5) --- dirty-pane cached on status_rev
+        let registers_section = widget::lazy(
+            (
+                self.status_rev,
+                self.status.pc,
+                self.status.privilege.clone(),
+                self.status.cycles,
+                self.status.instret,
+                self.status.halted,
+                self.status.exit_code,
+                self.status.regs,
+            ),
+            |dep: &(u64, u64, String, u64, u64, bool, Option<i64>, [u64; 32])| {
+                let (_, pc, privilege, cycles, instret, halted, exit_code, regs) = dep;
+                let mut reg_rows: Vec<Element<'static, Message>> = vec![widget::text(format!(
+                    "pc={:#x} mode={} cycles={} instret={} halted={} exit={}",
+                    pc,
+                    privilege,
+                    cycles,
+                    instret,
+                    halted,
+                    match exit_code {
+                        Some(c) => c.to_string(),
+                        None => "—".to_string(),
+                    },
+                ))
+                .into()];
+                for chunk in regs.chunks(4).enumerate() {
+                    let (i, regs) = chunk;
+                    let mut cells: Vec<Element<'_, Message>> = Vec::new();
+                    for (j, v) in regs.iter().enumerate() {
+                        let idx = i * 4 + j;
+                        cells.push(
+                            widget::text(format!("x{idx:<2} {:<4} = {:#018x}", REG_NAMES[idx], v))
+                                .font(cosmic::iced::Font::MONOSPACE)
+                                .into(),
+                        );
+                    }
+                    reg_rows.push(widget::row(cells).spacing(16).into());
+                }
+                widget::column(reg_rows).spacing(4)
             },
-        ))
-        .into()];
-        for chunk in self.status.regs.chunks(4).enumerate() {
-            let (i, regs) = chunk;
-            let mut cells: Vec<Element<'_, Message>> = Vec::new();
-            for (j, v) in regs.iter().enumerate() {
-                let idx = i * 4 + j;
-                cells.push(
-                    widget::text(format!("x{idx:<2} {:<4} = {:#018x}", REG_NAMES[idx], v))
-                        .font(cosmic::iced::Font::MONOSPACE)
-                        .into(),
-                );
-            }
-            reg_rows.push(widget::row(cells).spacing(16).into());
-        }
-        let registers_section = widget::column(reg_rows).spacing(4);
+        );
 
         let content = widget::column(vec![
             widget::text::heading("RV64 Emulator").into(),
@@ -1303,7 +1404,10 @@ mod tests {
         App {
             core: Core::default(),
             cmd_tx,
-            evt_rx,
+            evt_stream: event_stream(evt_rx),
+            status_rev: 0,
+            terminal_rev: 0,
+            frame_rev: 0,
             status: StatusSnapshot::unloaded(),
             loaded_mode: None,
             note: String::new(),
@@ -1482,16 +1586,15 @@ mod tests {
     fn wait_for_loaded(app: &App, timeout: std::time::Duration) -> Option<(EmuMode, u64)> {
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            match app.evt_rx.try_recv() {
-                Ok(Event::Loaded { mode, entry }) => return Some((mode, entry)),
-                Ok(_) => {}
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
+            match app.try_recv_event() {
+                Some(Event::Loaded { mode, entry }) => return Some((mode, entry)),
+                Some(_) => {}
+                None => {
                     if std::time::Instant::now() >= deadline {
                         return None;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
             }
         }
     }
