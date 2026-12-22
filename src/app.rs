@@ -370,65 +370,43 @@ impl App {
     }
 
     fn load_from_paths(&mut self) {
-        let read = |path: &str| -> Result<Vec<u8>, String> {
-            std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))
-        };
-        // Disk image for system-mode guests (bare-metal ELF and
-        // Linux kernel alike): read once here, attached at load
-        // time by the thread — the CLI `--disk` path. Empty field
-        // = no disk, exactly as before. User mode has no bus, so
-        // the field is ignored there.
-        let disk = match self.load_kind {
+        // Send paths, not bytes: the emulator thread reads the
+        // files (disk image included), so a big image cannot
+        // freeze the UI. Read failures return as Event::Error
+        // and land in the note as "Error: cannot read ..." —
+        // the same text as when the UI read them itself. Empty
+        // disk/initrd field = None; user mode has no bus, so the
+        // disk field is ignored there (no disk in the command).
+        let disk_path = match self.load_kind {
             LoadKind::System | LoadKind::Kernel if !self.disk_path.trim().is_empty() => {
-                match read(self.disk_path.trim()) {
-                    Ok(b) => Some(b),
-                    Err(e) => {
-                        self.note = format!("Error: {e}");
-                        return;
-                    }
-                }
+                Some(self.disk_path.trim().to_string())
             }
             _ => None,
         };
         match self.load_kind {
-            LoadKind::User => match read(self.elf_path.trim()) {
-                Ok(bytes) => {
-                    let name = self.elf_path.trim().to_string();
-                    self.send(Command::LoadUser {
-                        bytes,
-                        argv: vec![name],
-                    });
-                }
-                Err(e) => self.note = format!("Error: {e}"),
-            },
-            LoadKind::System => match read(self.elf_path.trim()) {
-                Ok(bytes) => self.send(Command::LoadSystem { bytes, disk }),
-                Err(e) => self.note = format!("Error: {e}"),
-            },
+            LoadKind::User => {
+                let path = self.elf_path.trim().to_string();
+                self.note = format!("Loading {path}...");
+                self.send(Command::LoadUserPath { path });
+            }
+            LoadKind::System => {
+                let path = self.elf_path.trim().to_string();
+                self.note = format!("Loading {path}...");
+                self.send(Command::LoadSystemPath { path, disk_path });
+            }
             LoadKind::Kernel => {
-                let kernel = match read(self.kernel_path.trim()) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        self.note = format!("Error: {e}");
-                        return;
-                    }
-                };
-                let initrd = if self.initrd_path.trim().is_empty() {
+                let kernel_path = self.kernel_path.trim().to_string();
+                let initrd_path = if self.initrd_path.trim().is_empty() {
                     None
                 } else {
-                    match read(self.initrd_path.trim()) {
-                        Ok(b) => Some(b),
-                        Err(e) => {
-                            self.note = format!("Error: {e}");
-                            return;
-                        }
-                    }
+                    Some(self.initrd_path.trim().to_string())
                 };
-                self.send(Command::LoadKernel {
-                    kernel,
-                    initrd,
+                self.note = format!("Loading {kernel_path}...");
+                self.send(Command::LoadKernelPath {
+                    kernel_path,
+                    initrd_path,
                     bootargs: self.bootargs.clone(),
-                    disk,
+                    disk_path,
                 });
             }
         }
@@ -457,8 +435,10 @@ impl App {
                     Some(EmuMode::System) => LoadKind::System,
                     _ => LoadKind::Kernel,
                 };
-                self.note = format!("Disk set: {path} — reloading program with the disk attached.");
                 self.load_from_paths();
+                // After load_from_paths so this note (the
+                // immediate feedback) wins over its "Loading...".
+                self.note = format!("Disk set: {path} — reloading program with the disk attached.");
             }
             _ => {
                 self.note = format!(
@@ -471,7 +451,7 @@ impl App {
     /// Apply a kernel path chosen in the Browse dialog: fill the
     /// kernel field and load exactly as if the path had been typed
     /// and Enter pressed — same validation, same error note, same
-    /// `Command::LoadKernel` to the emulator thread.
+    /// path load command to the emulator thread.
     fn apply_kernel_path(&mut self, path: String) {
         self.load_kind = LoadKind::Kernel;
         self.kernel_path = path;
@@ -1457,9 +1437,12 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         let _ = app.update(Message::ElfFilePicked(Some(missing.clone())));
-        // Field is still filled (same as typing a bad path), but the
-        // load fails through the same validation as typed input.
+        // Field is still filled (same as typing a bad path). The
+        // read happens on the emulator thread now: the note says
+        // Loading immediately, then the error event replaces it.
         assert_eq!(app.elf_path, missing);
+        assert!(app.note.starts_with("Loading "), "note was: {}", app.note);
+        wait_for_error_note(&mut app);
         assert!(
             app.note.starts_with("Error: cannot read"),
             "note was: {}",
@@ -1524,6 +1507,8 @@ mod tests {
             .into_owned();
         app.elf_path = missing.clone();
         let _ = app.update(Message::Load);
+        assert!(app.note.starts_with("Loading "), "note was: {}", app.note);
+        wait_for_error_note(&mut app);
         assert!(
             app.note.starts_with("Error: cannot read"),
             "note was: {}",
@@ -1560,9 +1545,11 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         let _ = app.update(Message::KernelFilePicked(Some(missing.clone())));
-        // Field is still filled (same as typing a bad path), but the
-        // load fails through the same validation as typed input.
+        // Field is still filled (same as typing a bad path); the
+        // thread-side read then reports the error asynchronously.
         assert_eq!(app.kernel_path, missing);
+        assert!(app.note.starts_with("Loading "), "note was: {}", app.note);
+        wait_for_error_note(&mut app);
         assert!(
             app.note.starts_with("Error: cannot read"),
             "note was: {}",
@@ -1578,6 +1565,31 @@ mod tests {
         let _ = app.update(Message::KernelFilePicked(None));
         assert_eq!(app.kernel_path, "/typed/kernel");
         assert_eq!(app.note, "kept");
+    }
+
+    /// Wait for the emulator thread to report a load error and
+    /// apply it to the note, as the live subscription would.
+    /// Path loads read files on that thread now, so a missing
+    /// file errors asynchronously, not inside `update()`.
+    fn wait_for_error_note(app: &mut App) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match app.try_recv_event() {
+                Some(ev @ Event::Error(_)) => {
+                    app.apply_event(ev);
+                    return;
+                }
+                Some(_) => {}
+                None => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "no Error event from emulator thread; note was: {}",
+                        app.note
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
     }
 
     /// Wait up to `timeout` for the emulator thread to report a
@@ -1700,14 +1712,16 @@ mod tests {
     fn load_with_missing_disk_reports_error() {
         let mut app = test_app();
         app.load_kind = LoadKind::System;
-        // The disk is read before the program, so a missing disk
-        // reports first — same validation as the other path fields.
+        // The disk is read before the program (on the emulator
+        // thread now), so a missing disk reports first.
         let missing = std::env::temp_dir()
             .join(format!("rv64-emu-gui-nope-disk-{}.img", std::process::id()))
             .to_string_lossy()
             .into_owned();
         app.disk_path = missing.clone();
         let _ = app.update(Message::Load);
+        assert!(app.note.starts_with("Loading "), "note was: {}", app.note);
+        wait_for_error_note(&mut app);
         assert!(
             app.note.starts_with("Error: cannot read"),
             "note was: {}",

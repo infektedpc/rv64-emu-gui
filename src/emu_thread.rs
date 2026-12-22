@@ -129,7 +129,10 @@ pub struct Frame {
 #[derive(Debug)]
 pub enum Command {
     /// Load a Linux user-mode ELF. `argv[0]` should be the program
-    /// name; `envp` entries are `KEY=VALUE`.
+    /// name; `envp` entries are `KEY=VALUE`. The UI sends
+    /// [`Command::LoadUserPath`] now; this bytes variant stays
+    /// for the thread tests.
+    #[allow(dead_code)]
     LoadUser {
         bytes: Vec<u8>,
         argv: Vec<String>,
@@ -145,12 +148,35 @@ pub enum Command {
     },
     /// Load a Linux kernel (ELF vmlinux or flat Image), optional
     /// initrd, kernel command line. `disk` is the same boot-time
-    /// virtio-blk image as in [`Command::LoadSystem`].
+    /// virtio-blk image as in [`Command::LoadSystem`]. The UI
+    /// sends [`Command::LoadKernelPath`] now; this bytes variant
+    /// stays for protocol symmetry with the other loads.
+    #[allow(dead_code)]
     LoadKernel {
         kernel: Vec<u8>,
         initrd: Option<Vec<u8>>,
         bootargs: String,
         disk: Option<Vec<u8>>,
+    },
+    /// Path-based loads: the emulator thread reads the files, so
+    /// a multi-hundred-MB disk image never blocks the UI thread
+    /// (the GUI froze ~1 min loading a Debian image when the UI
+    /// read it synchronously). Read failures come back as
+    /// [`Event::Error`] with the same `cannot read <path>: ...`
+    /// text the UI used to produce itself. `argv[0]` for user
+    /// mode is the path, exactly as the bytes-based load sent.
+    LoadUserPath {
+        path: String,
+    },
+    LoadSystemPath {
+        path: String,
+        disk_path: Option<String>,
+    },
+    LoadKernelPath {
+        kernel_path: String,
+        initrd_path: Option<String>,
+        bootargs: String,
+        disk_path: Option<String>,
     },
     Run,
     Pause,
@@ -436,6 +462,29 @@ pub fn spawn_emulator() -> (Sender<Command>, Receiver<Event>) {
     (cmd_tx, evt_rx)
 }
 
+/// Read one load file on the emulator thread. On failure, report
+/// through the normal error event (the UI note becomes
+/// `Error: cannot read <path>: ...`, as before) and return None
+/// so the caller abandons the load, keeping previous state.
+fn read_or_report(path: &str, tx: &Sender<Event>) -> Option<Vec<u8>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) => {
+            let _ = tx.send(Event::Error(format!("cannot read {path}: {e}")));
+            None
+        }
+    }
+}
+
+/// Optional variant: outer None = read failed (already reported,
+/// abandon the load); Some(None) = no file requested.
+fn read_optional_or_report(path: Option<String>, tx: &Sender<Event>) -> Option<Option<Vec<u8>>> {
+    match path {
+        None => Some(None),
+        Some(p) => read_or_report(&p, tx).map(Some),
+    }
+}
+
 struct ThreadState {
     loaded: Option<Loaded>,
     last_load: Option<LoadSpec>,
@@ -630,6 +679,49 @@ impl ThreadState {
                 },
                 tx,
             ),
+            // Path loads read disk first, then program/kernel,
+            // then initrd — the same order (and so the same
+            // first-error reported) as the old UI-side reads.
+            Command::LoadUserPath { path } => {
+                if let Some(bytes) = read_or_report(&path, tx) {
+                    self.do_load(
+                        LoadSpec::User {
+                            bytes,
+                            argv: vec![path],
+                        },
+                        tx,
+                    );
+                }
+            }
+            Command::LoadSystemPath { path, disk_path } => {
+                if let Some(disk) = read_optional_or_report(disk_path, tx) {
+                    if let Some(bytes) = read_or_report(&path, tx) {
+                        self.do_load(LoadSpec::System { bytes, disk }, tx);
+                    }
+                }
+            }
+            Command::LoadKernelPath {
+                kernel_path,
+                initrd_path,
+                bootargs,
+                disk_path,
+            } => {
+                if let Some(disk) = read_optional_or_report(disk_path, tx) {
+                    if let Some(kernel) = read_or_report(&kernel_path, tx) {
+                        if let Some(initrd) = read_optional_or_report(initrd_path, tx) {
+                            self.do_load(
+                                LoadSpec::Kernel {
+                                    kernel,
+                                    initrd,
+                                    bootargs,
+                                    disk,
+                                },
+                                tx,
+                            );
+                        }
+                    }
+                }
+            }
             Command::Run => {
                 if self.loaded.is_some() {
                     self.running = true;
@@ -1161,6 +1253,101 @@ mod tests {
             "expected Loaded(system), got {events:?}"
         );
         assert_eq!(blk_state(&mut state), (0, 0), "no disk = zero capacity");
+    }
+
+    #[test]
+    fn load_system_path_reads_files_and_attaches_disk() {
+        // Path-based load: the thread reads ELF + disk itself
+        // (the UI never touches the bytes), and the disk lands
+        // on virtio-blk with capacity = image bytes / 512.
+        let elf_path =
+            std::env::temp_dir().join(format!("rv64-emu-gui-path-elf-{}.elf", std::process::id()));
+        std::fs::write(&elf_path, demo_hello_bytes()).unwrap();
+        let disk_path =
+            std::env::temp_dir().join(format!("rv64-emu-gui-path-disk-{}.img", std::process::id()));
+        std::fs::write(&disk_path, vec![0xabu8; 2048]).unwrap();
+        let (tx, rx) = mpsc::channel::<Event>();
+        let mut state = ThreadState::new();
+        state.handle(
+            Command::LoadSystemPath {
+                path: elf_path.to_string_lossy().into_owned(),
+                disk_path: Some(disk_path.to_string_lossy().into_owned()),
+            },
+            &tx,
+        );
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Loaded {
+                    mode: EmuMode::System,
+                    ..
+                }
+            )),
+            "expected Loaded(system), got {events:?}"
+        );
+        assert_eq!(blk_state(&mut state), (4, 2048), "2 KiB image = 4 sectors");
+        std::fs::remove_file(&elf_path).unwrap();
+        std::fs::remove_file(&disk_path).unwrap();
+    }
+
+    #[test]
+    fn load_path_missing_file_reports_error_and_does_not_load() {
+        // Missing disk (read first) and missing program both
+        // report `cannot read <path>` and leave nothing loaded.
+        let (tx, rx) = mpsc::channel::<Event>();
+        let mut state = ThreadState::new();
+        let missing_disk = std::env::temp_dir()
+            .join(format!(
+                "rv64-emu-gui-path-nope-disk-{}.img",
+                std::process::id()
+            ))
+            .to_string_lossy()
+            .into_owned();
+        state.handle(
+            Command::LoadSystemPath {
+                path: "whatever.elf".to_string(),
+                disk_path: Some(missing_disk.clone()),
+            },
+            &tx,
+        );
+        assert!(state.loaded.is_none(), "missing disk must not load");
+        let missing_elf = std::env::temp_dir()
+            .join(format!(
+                "rv64-emu-gui-path-nope-elf-{}.elf",
+                std::process::id()
+            ))
+            .to_string_lossy()
+            .into_owned();
+        state.handle(
+            Command::LoadSystemPath {
+                path: missing_elf.clone(),
+                disk_path: None,
+            },
+            &tx,
+        );
+        assert!(state.loaded.is_none(), "missing ELF must not load");
+        assert!(state.last_load.is_none(), "failed loads keep no spec");
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Loaded { .. })),
+            "no Loaded event on read failure: {events:?}"
+        );
+        for missing in [&missing_disk, &missing_elf] {
+            assert!(
+                events.iter().any(|e| matches!(
+                    e,
+                    Event::Error(m) if m.starts_with("cannot read ") && m.contains(missing.as_str())
+                )),
+                "expected cannot-read error for {missing}, got {events:?}"
+            );
+        }
     }
 
     #[test]
